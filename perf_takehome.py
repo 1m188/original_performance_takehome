@@ -166,16 +166,12 @@ class KernelBuilder:
             need_d4_node = bool(depth4_rounds)
             need_runtime_consts = need_d4_node
             need_tree4 = bool(conv_set)
-            d1_madd = bool(cfg.get("d1_madd", False))
-            d1_set_cfg = cfg.get("d1_set")
-            d1_set = set()
-            if d1_set_cfg is not None:
-                for pair in d1_set_cfg:
-                    d1_set.add((int(pair[0]), int(pair[1])))
-            shift_mux_d1 = bool(cfg.get("shift_mux_d1", False))
-            shift_mux_d2 = bool(cfg.get("shift_mux_d2", False))
-            shift_mux_d3 = bool(cfg.get("shift_mux_d3", False))
-            need_d1diff = d1_madd or bool(d1_set) or shift_mux_d1
+            spec_vecs = set(cfg.get("spec_vecs", ()))
+            early_madd_vecs = set(cfg.get("early_madd_vecs", ()))
+            d1_madd_vecs = set(cfg.get("d1_madd_vecs", ()))
+            use_fast_setup = bool(cfg.get("fast_setup", False))
+            flow_val_addrs = int(cfg.get("flow_val_addrs", 11))
+            d0_alu_vecs = set(cfg.get("d0_alu_vecs", ()))
 
             next_rid = 0
             fresh_regs = []
@@ -212,6 +208,7 @@ class KernelBuilder:
                 if v not in scalar_vals:
                     scalar_vals.append(v)
             sa = {v: alloc(1) for v in scalar_vals}
+            s_zero = alloc(1) if use_fast_setup else None
             p_forest = alloc(1)
             p_values = alloc(1)
             p_tmp = alloc(1)
@@ -245,16 +242,12 @@ class KernelBuilder:
             mux_depth_max = min(3, forest_height)
             n_tree_consts = (1 << (mux_depth_max + 1)) - 1
             tree_consts = [new_reg(alloc(VLEN)) for _ in range(n_tree_consts)]
+            tree_diff1 = new_reg(alloc(VLEN)) if d1_madd_vecs else None
+            tree_diff2 = [new_reg(alloc(VLEN)) for _ in range(2)] if early_madd_vecs else None
+            tree_diff3 = [new_reg(alloc(VLEN)) for _ in range(4)] if early_madd_vecs else None
             tree4_consts = None
-            tree4_diff = None
-            hybrid_conv = bool(cfg.get("hybrid_conv", False))
             if need_tree4:
                 tree4_consts = [new_reg(alloc(VLEN)) for _ in range(16)]
-                if hybrid_conv:
-                    tree4_diff = [new_reg(alloc(VLEN)) for _ in range(8)]
-            tree_diff = new_reg(alloc(VLEN)) if need_d1diff else None
-            tree_diff2 = [new_reg(alloc(VLEN)) for _ in range(2)] if shift_mux_d2 else None
-            tree_diff3 = [new_reg(alloc(VLEN)) for _ in range(4)] if shift_mux_d3 else None
 
             nodes = []
             cur_vec = -1
@@ -289,8 +282,11 @@ class KernelBuilder:
             def emit_alu(opn, dest_tok, a_tok, b_tok, vec=-1, rnd=-1):
                 return add_node("fixed", "alu", (opn, dest_tok, a_tok, b_tok),
                          word_keys(a_tok)+word_keys(b_tok), word_keys(dest_tok), vec, rnd)
+            def emit_add_imm(dest_tok, a_tok, imm, vec=-1, rnd=-1):
+                return add_node("fixed", "flow", ("add_imm", dest_tok, a_tok, imm),
+                         word_keys(a_tok), word_keys(dest_tok), vec, rnd)
             def emit_valu(opn, dest_reg, a_reg, b_reg, vec=-1, rnd=-1):
-                add_node("fixed", "valu", (opn, dest_reg, a_reg, b_reg),
+                return add_node("fixed", "valu", (opn, dest_reg, a_reg, b_reg),
                          vreg_keys(a_reg)+vreg_keys(b_reg), vreg_keys(dest_reg), vec, rnd)
             def emit_madd(dest_reg, a_reg, b_reg, c_reg, vec=None, rnd=None):
                 return add_node("fixed", "valu", ("multiply_add", dest_reg, a_reg, b_reg, c_reg),
@@ -311,7 +307,7 @@ class KernelBuilder:
                 return add_node("fixed", "load", ("const", dest_addr, val), [], [("s", dest_addr)],
                          vec=-1, rnd=-1)
             def emit_vbroadcast(dest_reg, src_tok, vec=-1, rnd=-1):
-                add_node("fixed", "valu", ("vbroadcast", dest_reg, src_tok),
+                return add_node("fixed", "valu", ("vbroadcast", dest_reg, src_tok),
                          word_keys(src_tok), vreg_keys(dest_reg), vec, rnd)
 
             def operand_keys(spec):
@@ -382,6 +378,42 @@ class KernelBuilder:
                         m += 1
                 return tokens
 
+            def emit_value_addrs_fast():
+                nblocks = (nvec + VLEN - 1) // VLEN
+                addr_regs = [new_temp() for _ in range(nblocks)]
+                tokens = [None] * nvec
+                tokens[0] = p_values
+                if nvec == 1:
+                    return tokens
+                tokens[1] = (addr_regs[0], 1)
+                nd_a1 = emit_alu("+", tokens[1], p_values, sa[8], vec=-1, rnd=-1)
+                extra[nd_a1.id] = 96000.0
+                if nvec == 2:
+                    return tokens
+                tokens[2] = (addr_regs[0], 2)
+                nd_f2 = emit_add_imm(tokens[2], p_values, 16, vec=-1, rnd=-1)
+                extra[nd_f2.id] = 95000.0
+                flow_used = 1
+                p0 = tokens[1]
+                p1 = tokens[2]
+                for i in range(3, nvec):
+                    tok = (addr_regs[i // VLEN], i % VLEN)
+                    if (i % 2 == 0) and flow_used < flow_val_addrs:
+                        nd = emit_add_imm(tok, p1, 16, vec=-1, rnd=-1)
+                        extra[nd.id] = 95000.0 - i * 10.0
+                        p1 = tok
+                        flow_used += 1
+                    elif i % 2 == 1:
+                        nd = emit_alu("+", tok, p0, sa[16], vec=-1, rnd=-1)
+                        extra[nd.id] = 95000.0 - i * 10.0
+                        p0 = tok
+                    else:
+                        nd = emit_alu("+", tok, p1, sa[16], vec=-1, rnd=-1)
+                        extra[nd.id] = 95000.0 - i * 10.0
+                        p1 = tok
+                    tokens[i] = tok
+                return tokens
+
             # --- setup ---
             extra = {}
             cur_vec = -1; cur_rnd = -1
@@ -404,6 +436,45 @@ class KernelBuilder:
                 pval = 7 + n_nodes + batch_size
                 hc_addr_load_nodes = [emit_load_const(hc_val_addr_slots[i], pval + VLEN * i)
                                       for i in range(nvec)]
+            elif use_fast_setup:
+                const_load_nodes[4] = emit_load_const(sa[4], 4)
+                const_load_nodes[6] = emit_load_const(sa[6], 6)
+                n_4097 = emit_add_imm(sa[4097], s_zero, 4097, vec=-1, rnd=-1)
+                extra[n_4097.id] = 200000.0
+                n_c0 = emit_add_imm(sa[0x7ED55D16], s_zero, 0x7ED55D16, vec=-1, rnd=-1)
+                extra[n_c0.id] = 199000.0
+                n_s1 = emit_alu("==", sa[1], s_zero, s_zero, vec=-1, rnd=-1)
+                extra[n_s1.id] = 190000.0
+                n_s2 = emit_alu("+", sa[2], sa[1], sa[1], vec=-1, rnd=-1)
+                extra[n_s2.id] = 189000.0
+                n_s8 = emit_alu("+", sa[8], sa[4], sa[4], vec=-1, rnd=-1)
+                extra[n_s8.id] = 188000.0
+                n_s16 = emit_alu("*", sa[16], sa[4], sa[4], vec=-1, rnd=-1)
+                extra[n_s16.id] = 187500.0
+                n_s3 = emit_alu("-", s_tmp, sa[4], sa[1], vec=-1, rnd=-1)
+                extra[n_s3.id] = 187000.0
+                n_s19 = emit_alu("+", sa[19], sa[16], s_tmp, vec=-1, rnd=-1)
+                extra[n_s19.id] = 186500.0
+                n_s9 = emit_alu("+", sa[9], sa[8], sa[1], vec=-1, rnd=-1)
+                extra[n_s9.id] = 186000.0
+                n_s15 = emit_alu("-", sa[15], sa[16], sa[1], vec=-1, rnd=-1)
+                extra[n_s15.id] = 185000.0
+                n_s33 = emit_alu("+", sa[33], sa[16], sa[16], vec=-1, rnd=-1)
+                extra[n_s33.id] = 182000.0
+                n_s33b = emit_alu("+", sa[33], sa[33], sa[1], vec=-1, rnd=-1)
+                extra[n_s33b.id] = 181000.0
+                for v in BIG_HASH_VALS:
+                    if v == 0x7ED55D16:
+                        continue
+                    const_load_nodes[v] = emit_load_const(sa[v], v)
+                p_forest_load_node = emit_load_scalar(p_forest, sa[4], vec=-1, rnd=-1)
+                p_values_load_node = emit_load_scalar(p_values, sa[6], vec=-1, rnd=-1)
+                emit_alu("+", p_tmp, p_forest, sa[8], vec=-1, rnd=-1)
+                if need_runtime_consts:
+                    emit_alu("-", s_1mP, sa[1], p_forest, vec=-1, rnd=-1)
+                    emit_alu("-", s_2mP, sa[2], p_forest, vec=-1, rnd=-1)
+                    emit_alu("+", p_base4, p_forest, sa[15], vec=-1, rnd=-1)
+                    emit_alu("+", p_base4_p8, p_base4, sa[8], vec=-1, rnd=-1)
             else:
                 def make_const(v):
                     nd = emit_load_const(sa[v], v)
@@ -451,7 +522,9 @@ class KernelBuilder:
                 tree4_high_node = emit_vload(tree4_high, p_base4_p8, vec=-1, rnd=-1)
 
             for v in vec_vals_unique:
-                emit_vbroadcast(vec_const[v], sa[v], vec=-1, rnd=-1)
+                nd = emit_vbroadcast(vec_const[v], sa[v], vec=-1, rnd=-1)
+                if use_fast_setup and v in (4097, 0x7ED55D16, 19, 0xC761C23C):
+                    extra[nd.id] = 150000.0
             if need_runtime_consts:
                 emit_vbroadcast(vc_1mP, s_1mP, vec=-1, rnd=-1)
                 emit_vbroadcast(vc_2mP, s_2mP, vec=-1, rnd=-1)
@@ -459,24 +532,28 @@ class KernelBuilder:
                 emit_vbroadcast(vc_base4_p8, p_base4_p8, vec=-1, rnd=-1)
             for idx in range(n_tree_consts):
                 src = (tree_low, idx) if idx < 8 else (tree_high, idx - 8)
-                emit_vbroadcast(tree_consts[idx], src, vec=-1, rnd=-1)
-            if need_d1diff:
-                emit_valu("-", tree_diff, tree_consts[2], tree_consts[1], vec=-1, rnd=-1)
-            if shift_mux_d2:
-                emit_valu("-", tree_diff2[0], tree_consts[5], tree_consts[3], vec=-1, rnd=-1)
-                emit_valu("-", tree_diff2[1], tree_consts[6], tree_consts[4], vec=-1, rnd=-1)
-            if shift_mux_d3:
+                nd = emit_vbroadcast(tree_consts[idx], src, vec=-1, rnd=-1)
+                if use_fast_setup:
+                    extra[nd.id] = 140000.0 - idx * 100.0
+            if d1_madd_vecs:
+                nd = emit_flex("-", tree_diff1, ("r", tree_consts[2]), ("r", tree_consts[1]), rnd=-1)
+                extra[nd.id] = 136000.0
+            if early_madd_vecs:
+                nd = emit_valu("-", tree_diff2[0], tree_consts[5], tree_consts[3], vec=-1, rnd=-1)
+                extra[nd.id] = 135000.0
+                nd = emit_valu("-", tree_diff2[1], tree_consts[6], tree_consts[4], vec=-1, rnd=-1)
+                extra[nd.id] = 134900.0
                 for oo in range(4):
-                    emit_valu("-", tree_diff3[oo], tree_consts[11+oo], tree_consts[7+oo], vec=-1, rnd=-1)
+                    nd = emit_valu("-", tree_diff3[oo], tree_consts[11+oo], tree_consts[7+oo], vec=-1, rnd=-1)
+                    extra[nd.id] = 134800.0 - oo * 100.0
             if need_tree4:
                 for idx in range(16):
                     src = (tree4_low, idx) if idx < 8 else (tree4_high, idx - 8)
                     emit_vbroadcast(tree4_consts[idx], src, vec=-1, rnd=-1)
-                if hybrid_conv:
-                    for idx in range(8):
-                        emit_valu("-", tree4_diff[idx], tree4_consts[8+idx], tree4_consts[idx], vec=-1, rnd=-1)
             if hc_mem:
                 val_addr_tokens = hc_val_addr_slots
+            elif use_fast_setup:
+                val_addr_tokens = emit_value_addrs_fast()
             else:
                 val_addr_tokens = emit_value_addrs_alu()
             val_load_nodes = []
@@ -508,6 +585,33 @@ class KernelBuilder:
                         add_load_order(hc_runtime_load_nodes[key])
                 for i in range(1, nvec):
                     add_load_order(hc_addr_load_nodes[i])
+                    add_load_order(val_load_nodes[i])
+                if tree4_low_node is not None:
+                    add_load_order(tree4_low_node)
+                if tree4_high_node is not None:
+                    add_load_order(tree4_high_node)
+            elif use_fast_setup:
+                add_load_order(const_load_nodes[4])
+                add_load_order(const_load_nodes[6])
+                add_load_order(p_forest_load_node)
+                add_load_order(p_values_load_node)
+                add_load_order(tree_low_node)
+                add_load_order(val_load_nodes[0])
+                interleave_pairs = [
+                    (1, 0xC761C23C), (2, 19), (3, 33), (4, 0x165667B1),
+                    (5, 0xD3A2646C), (6, 9), (7, 0xFD7046C5), (8, 0xB55A4F09), (9, 16),
+                ]
+                for vi, cv in interleave_pairs:
+                    if vi < nvec:
+                        add_load_order(val_load_nodes[vi])
+                    if cv in const_load_nodes:
+                        add_load_order(const_load_nodes[cv])
+                for v in [1, 8, 2, 15]:
+                    if v in const_load_nodes:
+                        add_load_order(const_load_nodes[v])
+                if tree_high_node is not None:
+                    add_load_order(tree_high_node)
+                for i in range(10, nvec):
                     add_load_order(val_load_nodes[i])
                 if tree4_low_node is not None:
                     add_load_order(tree4_low_node)
@@ -565,27 +669,48 @@ class KernelBuilder:
                     depth = r % wrap_period
                     last = r == rounds - 1
                     do_update = not (last or depth == forest_height)
+                    use_spec = (i in spec_vecs) and (r < 4)
+                    did_xor = False
                     if depth == 0:
-                        node = tree_consts[0]
-                    elif depth == 1:
-                        node = new_temp()
-                        if d1_madd or shift_mux_d1 or (i, r) in d1_set:
-                            emit_madd(node, k, tree_diff, tree_consts[1], rnd=r)
+                        if r == 0 and i in d0_alu_vecs:
+                            for j in range(VLEN):
+                                emit_alu("^", (val, j), (val, j), (tree_low, 0), vec=i, rnd=r)
+                            did_xor = True
                         else:
+                            node = tree_consts[0]
+                    elif depth == 1:
+                        if i in d1_madd_vecs and r < 4:
+                            node = new_temp()
+                            emit_madd(node, k, tree_diff1, tree_consts[1], rnd=r)
+                        elif use_spec:
+                            v1 = new_temp(); v2 = new_temp()
+                            emit_flex("^", v1, ("r", val), ("r", tree_consts[1]), rnd=r)
+                            emit_flex("^", v2, ("r", val), ("r", tree_consts[2]), rnd=r)
+                            emit_vselect(val, k, v2, v1, rnd=r)
+                            did_xor = True
+                        else:
+                            node = new_temp()
                             emit_vselect(node, k, tree_consts[2], tree_consts[1], rnd=r)
                     elif depth == 2:
                         q1 = new_temp(); q2 = new_temp()
-                        if shift_mux_d2:
+                        if i in early_madd_vecs and r < 4:
                             emit_madd(q1, k, tree_diff2[0], tree_consts[3], rnd=r)
                             emit_madd(q2, k, tree_diff2[1], tree_consts[4], rnd=r)
                         else:
                             emit_vselect(q1, k, tree_consts[5], tree_consts[3], rnd=r)
                             emit_vselect(q2, k, tree_consts[6], tree_consts[4], rnd=r)
-                        node = new_temp()
-                        emit_vselect(node, bit1, q2, q1, rnd=r)
+                        if use_spec:
+                            v1 = new_temp(); v2 = new_temp()
+                            emit_flex("^", v1, ("r", val), ("r", q1), rnd=r)
+                            emit_flex("^", v2, ("r", val), ("r", q2), rnd=r)
+                            emit_vselect(val, bit1, v2, v1, rnd=r)
+                            did_xor = True
+                        else:
+                            node = new_temp()
+                            emit_vselect(node, bit1, q2, q1, rnd=r)
                     elif depth == 3:
                         pv = [new_temp() for _ in range(4)]
-                        if shift_mux_d3:
+                        if i in early_madd_vecs and r < 4:
                             for oo in range(4):
                                 emit_madd(pv[oo], k, tree_diff3[oo], tree_consts[7+oo], rnd=r)
                         else:
@@ -594,17 +719,20 @@ class KernelBuilder:
                         qv = [new_temp() for _ in range(2)]
                         for bb in range(2):
                             emit_vselect(qv[bb], bit1, pv[2+bb], pv[bb], rnd=r)
-                        node = new_temp()
-                        emit_vselect(node, bit2, qv[1], qv[0], rnd=r)
+                        if use_spec:
+                            v1 = new_temp(); v2 = new_temp()
+                            emit_flex("^", v1, ("r", val), ("r", qv[0]), rnd=r)
+                            emit_flex("^", v2, ("r", val), ("r", qv[1]), rnd=r)
+                            emit_vselect(val, bit2, v2, v1, rnd=r)
+                            did_xor = True
+                        else:
+                            node = new_temp()
+                            emit_vselect(node, bit2, qv[1], qv[0], rnd=r)
                     elif depth == 4:
                         if (i, r) in conv_set:
                             p = [new_temp() for _ in range(8)]
-                            if hybrid_conv:
-                                for idx in range(8):
-                                    emit_madd(p[idx], k, tree4_diff[idx], tree4_consts[idx], rnd=r)
-                            else:
-                                for idx in range(8):
-                                    emit_vselect(p[idx], k, tree4_consts[8+idx], tree4_consts[idx], rnd=r)
+                            for idx in range(8):
+                                emit_vselect(p[idx], k, tree4_consts[8+idx], tree4_consts[idx], rnd=r)
                             q = [new_temp() for _ in range(4)]
                             for idx in range(4):
                                 emit_vselect(q[idx], bit1, p[4+idx], p[idx], rnd=r)
@@ -624,7 +752,8 @@ class KernelBuilder:
                         node = new_temp()
                         for j in range(VLEN):
                             emit_load_scalar((node, j), (k, j), rnd=r)
-                    emit_flex("^", val, ("r", val), ("r", node), rnd=r)
+                    if not did_xor:
+                        emit_flex("^", val, ("r", val), ("r", node), rnd=r)
                     emit_hash(val, r)
                     if last or depth == forest_height:
                         continue
@@ -785,11 +914,8 @@ class KernelBuilder:
             n_ops = len(nodes)
             rem = list(pred_count_base)
             est = [0] * n_ops
-            state = [0] * n_ops
-            form = [-1] * n_ops
             start_cycle = [-1] * n_ops
             end_cycle = [-1] * n_ops
-            lane_cycles = [None] * n_ops
             done_count = 0
             Rv = sum(1 for nd in nodes if nd.kind == "fixed" and nd.engine == "valu")
             Ra = sum(1 for nd in nodes if nd.kind == "fixed" and nd.engine == "alu")
@@ -798,14 +924,17 @@ class KernelBuilder:
             Rd = sum(1 for nd in nodes if nd.kind == "dual")
             Rm = sum(1 for nd in nodes if nd.kind == "fixed" and nd.engine == "flow")
             credit = 1.0
-            flex_bias = cfg.get("flex_bias", 0.0)
-            flow_policy = cfg.get("flow_policy", "score")
-            mand_adv = cfg.get("mand_adv", 0.0)
-            opt_adv = cfg.get("opt_adv", 0.0)
-            slack_weight = cfg.get("slack_weight", 10.0)
-            slack_thresh = cfg.get("slack_thresh", 0.0)
-            budget_bias = cfg.get("budget_bias", 82.5)
-            budget_thresh = cfg.get("budget_thresh", 0.0)
+            flex_bias_base = cfg.get("flex_bias", 0.5)
+            tail_fb_t = cfg.get("tail_fb_t", 985)
+            tail_fb = cfg.get("tail_fb", flex_bias_base)
+            flow_policy = cfg.get("flow_policy", "dynbudget_score")
+            budget_bias = cfg.get("budget_bias", 50.0)
+            mand_after_t = cfg.get("mand_after_t", 99999)
+            max_opt_flow = cfg.get("max_opt_flow", 99999)
+            hard_cap_opt = cfg.get("hard_cap_opt", False)
+            opt_used = 0
+            nosplit_vecs = set(cfg.get("nosplit_vecs", ()))
+            nosplit_rnd_max = int(cfg.get("nosplit_rnd_max", 4))
 
             fwmin = {}
             fwmax = {}
@@ -832,59 +961,10 @@ class KernelBuilder:
             h_tri = []
             h_dual = []
             future = defaultdict(list)
-            fade_t0 = cfg.get("fade_t0")
-            fade_span = float(cfg.get("fade_span", 200.0))
-            fade_min = float(cfg.get("fade_min", 0.0))
-            fade_rebuild = int(cfg.get("fade_rebuild", 8))
-            P_vec = meta.get("P_vec")
-            def p_scale(tt):
-                if fade_t0 is None or P_vec is None:
-                    return 1.0
-                if tt <= fade_t0:
-                    return 1.0
-                if tt >= fade_t0 + fade_span:
-                    return fade_min
-                x = (tt - fade_t0) / fade_span
-                return 1.0 + (fade_min - 1.0) * x
-            def dyn_score(u, tt):
-                sc = score[u]
-                if fade_t0 is not None and P_vec is not None:
-                    nd = nodes[u]
-                    if nd.vec >= 0 and nd.vec < len(P_vec) and nd.rnd is not None and nd.rnd >= 0:
-                        sc += (p_scale(tt) - 1.0) * P_vec[nd.vec]
-                return sc
-            def rebuild_heaps(tt):
-                for e in ENGINES:
-                    h = heaps[e]
-                    if h:
-                        h[:] = [(-dyn_score(u, tt), u) for _, u in h]
-                        heapq.heapify(h)
-                h_flex[:] = [(-dyn_score(u, tt), u) for _, u in h_flex]
-                heapq.heapify(h_flex)
-                h_tri[:] = [(-dyn_score(u, tt), u) for _, u in h_tri]
-                heapq.heapify(h_tri)
-                h_dual[:] = [(-dyn_score(u, tt), u) for _, u in h_dual]
-                heapq.heapify(h_dual)
 
-            held_opt = []
-            opt_hold = int(cfg.get("opt_hold", 0))
             def push_ready(u):
                 nd = nodes[u]
-                if opt_hold > 0 and nd.kind in ("tri", "dual"):
-                    heapq.heappush(held_opt, (t_cur + opt_hold, u))
-                    return
-                item = (-dyn_score(u, t_cur), u)
-                if nd.kind == "flex":
-                    heapq.heappush(h_flex, item)
-                elif nd.kind == "tri":
-                    heapq.heappush(h_tri, item)
-                elif nd.kind == "dual":
-                    heapq.heappush(h_dual, item)
-                else:
-                    heapq.heappush(heaps[nd.engine], item)
-            def push_ready_now(u):
-                nd = nodes[u]
-                item = (-dyn_score(u, t_cur), u)
+                item = (-score[u], u)
                 if nd.kind == "flex":
                     heapq.heappush(h_flex, item)
                 elif nd.kind == "tri":
@@ -896,7 +976,6 @@ class KernelBuilder:
 
             t_cur = 0
             def release(u, end_c):
-                nonlocal done_count
                 for v, lat in succs[u]:
                     cand = end_c + lat
                     if cand > est[v]:
@@ -918,39 +997,19 @@ class KernelBuilder:
             t = 0
             while done_count < n_ops:
                 t_cur = t
-                if fade_t0 is not None and t > fade_t0 and fade_rebuild > 0 and (t - fade_t0) % fade_rebuild == 0:
-                    rebuild_heaps(t)
                 due = future.pop(t, None)
                 if due:
                     for u in due:
                         push_ready(u)
-                while held_opt and held_opt[0][0] <= t:
-                    rc, u = heapq.heappop(held_opt)
-                    push_ready_now(u)
                 bundle = {e: [] for e in ENGINES}
-                bundle_eng = {e: 0 for e in ENGINES}
-                progressed_any = True
-                while progressed_any:
-                    progressed_any = False
-                    # flow: mandatory fixed vselects + optional tri/dual
-                    while bundle_eng["flow"] < 1:
+                be = {e: 0 for e in ENGINES}
+                flex_bias = tail_fb if t >= tail_fb_t else flex_bias_base
+                prog = True
+                while prog:
+                    prog = False
+                    while be["flow"] < 1:
                         hf = heaps["flow"]
                         if not hf and not h_tri and not h_dual:
-                            if held_opt:
-                                rc, u = heapq.heappop(held_opt)
-                                nd = nodes[u]
-                                if nd.kind == "tri":
-                                    slot = tri_slot_flow(nd); Rt -= 1
-                                else:
-                                    slot = dual_slot_flow(nd); Rd -= 1
-                                bundle["flow"].append(slot)
-                                bundle_eng["flow"] += 1
-                                state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
-                                lifetime_write(nd, t); lifetime_read(nd, t)
-                                done_count += 1
-                                release(u, t)
-                                progressed_any = True
-                                continue
                             break
                         mand = hf[0] if hf else None
                         opt = None
@@ -959,192 +1018,158 @@ class KernelBuilder:
                             opt = h_tri[0]; opt_kind = "tri"
                         if h_dual and (opt is None or h_dual[0] < opt):
                             opt = h_dual[0]; opt_kind = "dual"
-                        choose_mand = False
                         if mand is not None and opt is None:
-                            choose_mand = True
+                            cm = True
                         elif mand is None:
-                            choose_mand = False
+                            if hard_cap_opt and opt_used >= max_opt_flow:
+                                break
+                            cm = False
+                        elif t >= mand_after_t or opt_used >= max_opt_flow:
+                            cm = True
+                        elif flow_policy == "mand_first":
+                            cm = True
+                        elif flow_policy == "dynbudget_score":
+                            Wc = Rv + (Ra + spill_left) / 8.0 + Rf + Rt + Rd
+                            ystar = (Wc - 7.5 * Rm - budget_bias) / 8.5
+                            cm = True if ystar <= 0.0 else (-mand[0] >= -opt[0])
                         else:
-                            ms = -mand[0]
-                            os_ = -opt[0]
-                            if flow_policy == "mand_first":
-                                choose_mand = True
-                            elif flow_policy == "opt_first":
-                                choose_mand = False
-                            elif flow_policy == "score":
-                                choose_mand = (ms + mand_adv >= os_ + opt_adv)
-                            elif flow_policy == "dynbudget" or flow_policy == "heightbudget":
-                                Wc = Rv + (Ra + spill_left) / 8.0 + Rf + Rt + Rd
-                                ystar = (Wc - 7.5 * Rm - budget_bias) / 8.5
-                                if ystar <= budget_thresh:
-                                    choose_mand = True
-                                elif flow_policy == "heightbudget":
-                                    hm = meta["height"][mand[1]]
-                                    ho = meta["height"][opt[1]]
-                                    choose_mand = (hm + cfg.get("h_margin", 0.0) >= ho)
-                                elif cfg.get("budget_gate", False):
-                                    choose_mand = (ms + mand_adv >= os_ + opt_adv)
-                                else:
-                                    choose_mand = False
-                            else:  # slack
-                                Wc = Rv + (Ra + spill_left) / 8.0 + Rf + Rt + Rd
-                                slack = Wc / 7.5 - Rm
-                                if slack < slack_thresh:
-                                    sb = 0.0
-                                else:
-                                    sb = (slack - slack_thresh) * slack_weight
-                                choose_mand = (ms + mand_adv >= os_ + opt_adv + sb)
-                        if choose_mand:
+                            cm = (-mand[0] >= -opt[0])
+                        if cm:
                             _, u = heapq.heappop(hf)
                             nd = nodes[u]
-                            slot = nd.slot
-                            bundle["flow"].append(slot)
-                            bundle_eng["flow"] += 1
-                            state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
+                            bundle["flow"].append(nd.slot)
+                            be["flow"] += 1
+                            start_cycle[u] = t; end_cycle[u] = t
                             lifetime_write(nd, t); lifetime_read(nd, t)
                             done_count += 1; Rm -= 1
                             release(u, t)
-                            progressed_any = True
+                            prog = True
                         else:
                             h = h_tri if opt_kind == "tri" else h_dual
                             _, u = heapq.heappop(h)
                             nd = nodes[u]
+                            slot = tri_slot_flow(nd) if opt_kind == "tri" else dual_slot_flow(nd)
                             if opt_kind == "tri":
-                                slot = tri_slot_flow(nd)
                                 Rt -= 1
                             else:
-                                slot = dual_slot_flow(nd)
                                 Rd -= 1
                             bundle["flow"].append(slot)
-                            bundle_eng["flow"] += 1
-                            state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
+                            be["flow"] += 1
+                            start_cycle[u] = t; end_cycle[u] = t
                             lifetime_write(nd, t); lifetime_read(nd, t)
-                            done_count += 1
+                            done_count += 1; opt_used += 1
                             release(u, t)
-                            progressed_any = True
-                    # load
+                            prog = True
                     h = heaps["load"]
-                    while bundle_eng["load"] < 2 and h:
+                    while be["load"] < 2 and h:
                         _, u = heapq.heappop(h)
                         nd = nodes[u]
                         bundle["load"].append(nd.slot)
-                        bundle_eng["load"] += 1
-                        state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
+                        be["load"] += 1
+                        start_cycle[u] = t; end_cycle[u] = t
                         lifetime_write(nd, t); lifetime_read(nd, t)
                         done_count += 1
                         release(u, t)
-                        progressed_any = True
-                    # store
+                        prog = True
                     h = heaps["store"]
-                    while bundle_eng["store"] < 2 and h:
+                    while be["store"] < 2 and h:
                         _, u = heapq.heappop(h)
                         nd = nodes[u]
                         bundle["store"].append(nd.slot)
-                        bundle_eng["store"] += 1
-                        state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
+                        be["store"] += 1
+                        start_cycle[u] = t; end_cycle[u] = t
                         lifetime_write(nd, t); lifetime_read(nd, t)
                         done_count += 1
                         release(u, t)
-                        progressed_any = True
-
-                    # spill lanes first
-                    if spill_u is not None and bundle_eng["alu"] < 12:
-                        avail = 12 - bundle_eng["alu"]
+                        prog = True
+                    if spill_u is not None and be["alu"] < 12:
+                        avail = 12 - be["alu"]
                         place = min(spill_left, avail)
                         nd = nodes[spill_u]
                         j0 = 8 - spill_left
                         for j in range(j0, j0 + place):
-                            if nd.kind == "flex":
-                                slot = flex_aslot(nd, meta, j)
-                            else:
-                                slot = tri_aslot(nd, j)
-                            bundle["alu"].append(slot)
-                            bundle_eng["alu"] += 1
-                            lane_cycles[spill_u].append(t)
+                            bundle["alu"].append(flex_aslot(nd, meta, j) if nd.kind == "flex" else tri_aslot(nd, j))
+                            be["alu"] += 1
                         spill_left -= place
                         if place > 0:
-                            progressed_any = True
+                            prog = True
                         if spill_left == 0:
                             u = spill_u; spill_u = None
-                            state[u] = 2; end_cycle[u] = t
-                            lifetime_write(nd, t)
-                            lifetime_read(nd, t)
+                            end_cycle[u] = t
+                            lifetime_write(nd, t); lifetime_read(nd, t)
                             done_count += 1
                             release(u, t)
-
-                    # fixed valu first
+                    if nosplit_vecs and t < 75 and h_flex and (be["alu"] > 4 or spill_u is not None):
+                        while be["valu"] < 6 and h_flex:
+                            u_top = h_flex[0][1]
+                            nd_top = nodes[u_top]
+                            if nd_top.vec in nosplit_vecs and nd_top.rnd is not None and nd_top.rnd <= nosplit_rnd_max:
+                                heapq.heappop(h_flex)
+                                slot = flex_vslot(nd_top, meta); Rf -= 1
+                                bundle["valu"].append(slot); be["valu"] += 1
+                                start_cycle[u_top] = t; end_cycle[u_top] = t
+                                lifetime_write(nd_top, t); lifetime_read(nd_top, t)
+                                done_count += 1
+                                release(u_top, t)
+                                prog = True
+                            else:
+                                break
                     hv = heaps["valu"]
-                    while bundle_eng["valu"] < 6 and hv:
+                    while be["valu"] < 6 and hv:
                         _, u = heapq.heappop(hv)
                         nd = nodes[u]
                         bundle["valu"].append(nd.slot)
-                        bundle_eng["valu"] += 1
-                        state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
+                        be["valu"] += 1
+                        start_cycle[u] = t; end_cycle[u] = t
                         lifetime_write(nd, t); lifetime_read(nd, t)
                         done_count += 1; Rv -= 1
                         release(u, t)
-                        progressed_any = True
-                    # fixed alu next
+                        prog = True
                     ha = heaps["alu"]
-                    while bundle_eng["alu"] < 12 and ha:
+                    while be["alu"] < 12 and ha:
                         _, u = heapq.heappop(ha)
                         nd = nodes[u]
                         bundle["alu"].append(nd.slot)
-                        bundle_eng["alu"] += 1
-                        state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
+                        be["alu"] += 1
+                        start_cycle[u] = t; end_cycle[u] = t
                         lifetime_write(nd, t); lifetime_read(nd, t)
                         done_count += 1; Ra -= 1
                         release(u, t)
-                        progressed_any = True
+                        prog = True
 
-                    def schedule_on_valu(u):
-                        nonlocal done_count, Rv, Rf, Rt, Rd
+                    def sched_v(u):
+                        nonlocal done_count, Rf, Rt, Rd
                         nd = nodes[u]
                         if nd.kind == "flex":
                             slot = flex_vslot(nd, meta); Rf -= 1
                         elif nd.kind == "tri":
                             slot = tri_slot_valu(nd); Rt -= 1
-                        elif nd.kind == "dual":
-                            slot = dual_slot_valu(nd); Rd -= 1
                         else:
-                            raise RuntimeError("bad kind for valu")
-                        bundle["valu"].append(slot)
-                        bundle_eng["valu"] += 1
-                        form[u] = 0
-                        state[u] = 2; start_cycle[u] = t; end_cycle[u] = t
+                            slot = dual_slot_valu(nd); Rd -= 1
+                        bundle["valu"].append(slot); be["valu"] += 1
+                        start_cycle[u] = t; end_cycle[u] = t
                         lifetime_write(nd, t); lifetime_read(nd, t)
                         done_count += 1
                         release(u, t)
 
-                    def schedule_alu_split(u):
+                    def sched_a(u):
                         nonlocal done_count, Rf, Rt, spill_u, spill_left
                         nd = nodes[u]
                         if nd.kind == "flex":
                             Rf -= 1
-                        elif nd.kind == "tri":
-                            Rt -= 1
                         else:
-                            raise RuntimeError("bad kind for alu")
-                        avail = 12 - bundle_eng["alu"]
+                            Rt -= 1
+                        avail = 12 - be["alu"]
                         place = min(8, avail)
-                        lane_cycles[u] = []
                         for jj in range(place):
-                            if nd.kind == "flex":
-                                slot = flex_aslot(nd, meta, jj)
-                            else:
-                                slot = tri_aslot(nd, jj)
-                            bundle["alu"].append(slot)
-                            bundle_eng["alu"] += 1
-                            lane_cycles[u].append(t)
-                        form[u] = 1
+                            bundle["alu"].append(flex_aslot(nd, meta, jj) if nd.kind == "flex" else tri_aslot(nd, jj))
+                            be["alu"] += 1
                         start_cycle[u] = t
-                        state[u] = 1
                         lifetime_write(nd, t); lifetime_read(nd, t)
                         if place < 8:
-                            spill_u = u
-                            spill_left = 8 - place
+                            spill_u = u; spill_left = 8 - place
                         else:
-                            state[u] = 2; end_cycle[u] = t
+                            end_cycle[u] = t
                             done_count += 1
                             release(u, t)
 
@@ -1154,86 +1179,86 @@ class KernelBuilder:
                             if h and (best is None or h[0] < best):
                                 best = h[0]
                         return best
-                    tri_no_alu = cfg.get("tri_no_alu", False)
-                    def best_aluable():
-                        best = None
-                        hs = (h_flex,) if tri_no_alu else (h_flex, h_tri)
-                        for h in hs:
-                            if h and (best is None or h[0] < best):
-                                best = h[0]
-                        return best
 
-                    # flexible compute pool (flex/tri/dual)
+                    def pop_aluable(avoid_split):
+                        if not avoid_split:
+                            best = None
+                            for h in (h_flex, h_tri):
+                                if h and (best is None or h[0] < best):
+                                    best = h[0]
+                            if best is None:
+                                return None
+                            u = best[1]; nd = nodes[u]
+                            heapq.heappop(h_flex if nd.kind == "flex" else h_tri)
+                            return u
+                        best_item = None; best_h = None; best_idx = -1
+                        for h in (h_flex, h_tri):
+                            for idx, item in enumerate(h):
+                                u = item[1]; nd = nodes[u]
+                                if nd.vec in nosplit_vecs and nd.rnd is not None and nd.rnd <= nosplit_rnd_max:
+                                    continue
+                                if best_item is None or item < best_item:
+                                    best_item = item; best_h = h; best_idx = idx
+                        if best_item is None:
+                            best = None
+                            for h in (h_flex, h_tri):
+                                if h and (best is None or h[0] < best):
+                                    best = h[0]
+                            if best is None:
+                                return None
+                            u = best[1]; nd = nodes[u]
+                            heapq.heappop(h_flex if nd.kind == "flex" else h_tri)
+                            return u
+                        u = best_item[1]
+                        best_h[best_idx] = best_h[-1]; best_h.pop(); heapq.heapify(best_h)
+                        return u
+
                     while True:
-                        can_v = bundle_eng["valu"] < 6
-                        can_a = bundle_eng["alu"] < 12 and spill_u is None
-                        if not can_v and not can_a:
-                            break
-                        if not h_flex and not h_tri and not h_dual:
+                        can_v = be["valu"] < 6
+                        can_a = be["alu"] < 12 and spill_u is None
+                        if (not can_v and not can_a) or (not h_flex and not h_tri and not h_dual):
                             break
                         R_at = Rf + Rt
                         Rv_tot = Rv + Rd
                         Ra_eff = Ra + spill_left
                         if R_at > 0:
-                            x_need = (Ra_eff + 8 * R_at - 2 * Rv_tot) / 10.0 + flex_bias
-                            if x_need < 0.0: x_need = 0.0
-                            if x_need > R_at: x_need = float(R_at)
+                            x_need = max(0.0, min(float(R_at), (Ra_eff + 8 * R_at - 2 * Rv_tot) / 10.0 + flex_bias))
                             p_v = x_need / R_at
                         else:
                             p_v = 1.0
                         credit += p_v
-                        want_valu = credit >= 1.0
-                        if want_valu:
+                        want_v = credit >= 1.0
+                        avoid_split = bool(nosplit_vecs) and (12 - be["alu"]) < 8
+                        if want_v:
                             if can_v:
-                                it = best_valuable()
-                                u = it[1]
-                                nd = nodes[u]
-                                # pop from its heap
-                                h = h_flex if nd.kind == "flex" else (h_tri if nd.kind == "tri" else h_dual)
-                                heapq.heappop(h)
-                                schedule_on_valu(u)
-                                credit -= 1.0
+                                u = best_valuable()[1]; nd = nodes[u]
+                                heapq.heappop(h_flex if nd.kind == "flex" else (h_tri if nd.kind == "tri" else h_dual))
+                                sched_v(u); credit -= 1.0
                             elif can_a:
-                                it = best_aluable()
-                                if it is None:
+                                u = pop_aluable(avoid_split)
+                                if u is None:
                                     break
-                                u = it[1]
-                                nd = nodes[u]
-                                h = h_flex if nd.kind == "flex" else h_tri
-                                heapq.heappop(h)
-                                schedule_alu_split(u)
+                                sched_a(u)
                             else:
                                 break
                         else:
                             if can_a:
-                                it = best_aluable()
-                                if it is not None:
-                                    u = it[1]
-                                    nd = nodes[u]
-                                    h = h_flex if nd.kind == "flex" else h_tri
-                                    heapq.heappop(h)
-                                    schedule_alu_split(u)
+                                u = pop_aluable(avoid_split)
+                                if u is not None:
+                                    sched_a(u)
                                 elif can_v:
-                                    it = best_valuable()
-                                    u = it[1]
-                                    nd = nodes[u]
-                                    h = h_flex if nd.kind == "flex" else (h_tri if nd.kind == "tri" else h_dual)
-                                    heapq.heappop(h)
-                                    schedule_on_valu(u)
-                                    credit -= 1.0
+                                    u = best_valuable()[1]; nd = nodes[u]
+                                    heapq.heappop(h_flex if nd.kind == "flex" else (h_tri if nd.kind == "tri" else h_dual))
+                                    sched_v(u); credit -= 1.0
                                 else:
                                     break
                             elif can_v:
-                                it = best_valuable()
-                                u = it[1]
-                                nd = nodes[u]
-                                h = h_flex if nd.kind == "flex" else (h_tri if nd.kind == "tri" else h_dual)
-                                heapq.heappop(h)
-                                schedule_on_valu(u)
-                                credit -= 1.0
+                                u = best_valuable()[1]; nd = nodes[u]
+                                heapq.heappop(h_flex if nd.kind == "flex" else (h_tri if nd.kind == "tri" else h_dual))
+                                sched_v(u); credit -= 1.0
                             else:
                                 break
-                        progressed_any = True
+                        prog = True
                 if any(bundle[e] for e in ENGINES):
                     bundles.append(bundle)
                 t += 1
@@ -1243,28 +1268,29 @@ class KernelBuilder:
             # colorize fresh regs
             items = []
             for rid in fresh_ids:
-                if rid not in fwmin:
+                a = fwmin.get(rid)
+                if a is None:
                     continue
-                wmin = fwmin[rid]
-                wmax = fwmax.get(rid, wmin)
-                rmax = frmax.get(rid, -1)
-                ready = max(wmax + 1, rmax)
-                items.append((wmin, rid, ready))
+                b = max(fwmax[rid] + 1, frmax.get(rid, -1))
+                items.append((a, b, rid))
             items.sort()
-            free_blocks = []
+            active = []
+            free = []
             reg_block = {}
             K = 0
-            for wmin, rid, ready in items:
-                if free_blocks and free_blocks[0][0] <= wmin:
-                    _, b = heapq.heappop(free_blocks)
+            for a, b, rid in items:
+                while active and active[0][0] <= a:
+                    _, c = heapq.heappop(active)
+                    heapq.heappush(free, c)
+                if free:
+                    c = heapq.heappop(free)
                 else:
-                    b = K; K += 1
-                reg_block[rid] = b
-                heapq.heappush(free_blocks, (ready, b))
+                    c = K; K += 1
+                reg_block[rid] = c
+                heapq.heappush(active, (b, c))
 
-            return dict(bundles=bundles, form=form, start=start_cycle, end=end_cycle,
-                        K=K, reg_block=reg_block, n_cycles=len(bundles),
-                        lane_cycles=lane_cycles)
+            return dict(bundles=bundles, start=start_cycle, end=end_cycle,
+                        K=K, reg_block=reg_block, n_cycles=len(bundles))
 
         def resolve(tok):
             if isinstance(tok, int):
@@ -1278,6 +1304,8 @@ class KernelBuilder:
             name = slot[0]
             if name == "const":
                 return ("const", slot[1], slot[2])
+            if name == "add_imm":
+                return ("add_imm", resolve(slot[1]), resolve(slot[2]), slot[3])
             out = [name]
             for x in slot[1:]:
                 out.append(resolve(x))
@@ -1313,106 +1341,144 @@ class KernelBuilder:
         nvec = batch_size // VLEN
         is_hot = (forest_height == 10 and rounds == 16 and nvec == 32)
         if is_hot:
-            cfg = {
-                "K15": 19,
-                "flow_policy": "mand_first",
-                "flex_bias": 6.0,
-                "justify_iters": 3,
-                "P": [52.35460296845322, 91.96547456470704, 25.001922700451225, 5.235319757970489, 44.682437127734126, -39.03691071734963, -49.28606619424736, -58.58511491414632, -41.296206729197436, -78.30209433269204, -94.08030419651784, -79.32712822687782, -162.81225768710686, -122.25697575097165, -146.36868100287347, -196.80787928066258, -177.66231438012392, -132.6420542659102, -290.4062321290558, -208.22501834595982, -191.88907395006765, -254.7239956674692, -227.72550505808334, -229.0255902622394, -283.5831666675377, -290.0081848169342, -206.7092869539204, -229.8977748869444, -247.7129351577016, -267.03590533871824, -256.4447482326275, -261.01536078605284],
-                "Q": [-46.82829251950054, 40.86824681014031, -14.117153827308003, -12.59184608024868, -29.6576180107602, 58.62932673634898, 35.28113530997745, 60.646399124036456, -7.682449236208184, -15.68524531852202, 51.19339590031738, 26.259167124854507, -11.941957581137483, -22.882060249211726, -55.87062440226059, -47.241503003949624],
+            base_cfg = {
+                "K15": 15,
+                "conv_last_vectors": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 22, 31],
+                "spec_vecs": (0,),
+                "early_madd_vecs": (1, 2, 3),
+                "d1_madd_vecs": (1, 2, 3),
+                "d0_alu_vecs": (0, 1, 2, 3),
+                "fast_setup": True,
+                "flow_val_addrs": 12,
+                "hc_mem": False,
+                "flow_policy": "dynbudget_score",
+                "budget_bias": 54.5,
+                "flex_bias": 0.5,
+                "tail_fb": -0.5,
+                "tail_fb_t": 985,
+                "nosplit_vecs": (0, 1, 2, 3),
+                "nosplit_rnd_max": 4,
             }
+            hot_cfg = dict(base_cfg)
+            hot_cfg.update({
+                "budget_bias": 88.17530619713807,
+                "flex_bias": 0.9387728437697652,
+                "tail_fb": -0.050983355348453996,
+                "tail_fb_t": 980,
+                "max_opt_flow": 99999,
+            })
+            P0 = [
+                128.0, 120.0, 112.0, 104.0, 96.0, 97.23721677623215, 80.0, 72.0,
+                37.70497267971707, 56.0, 48.0, 36.560583785133154, 39.82979932526468,
+                23.8958444167015, 16.0, 18.37111502352365, 0.0, -8.0, -16.0, -24.0,
+                -32.0, -40.0, -63.85265062793699, -56.0, -64.0, -72.0, -80.0, -88.0,
+                -96.0, -104.0, -112.0, -120.0,
+            ]
+            Q0 = [
+                -46.82829251950054, 32.36724674506668, -14.117153827308003,
+                -12.59184608024868, -31.781598234409188, 62.33896440866159,
+                35.28113530997745, 58.712302597843276, -9.84523229820088,
+                -15.68524531852202, 51.19339590031738, 26.259167124854507,
+                -11.941957581137483, -22.882060249211726, -55.87062440226059,
+                -47.241503003949624,
+            ]
+            d_vr = {
+                (22, 12): -7000.0, (22, 13): -6000.0, (22, 14): -6000.0, (22, 15): -6000.0,
+                (15, 11): 1000.0, (23, 6): -15000.0, (4, 13): -4000.0, (4, 14): -4000.0,
+                (4, 15): -4000.0, (2, 2): -12000.0, (6, 3): 8000.0, (22, 8): -4000.0,
+                (22, 9): -4000.0, (22, 10): 11000.0, (22, 11): -4000.0, (13, 5): -1000.0,
+                (0, 2): 2000.0, (22, 1): -8000.0, (25, 12): -5000.0, (1, 4): 2000.0,
+                (14, 4): -4000.0, (14, 5): -4000.0, (14, 6): -4000.0, (14, 7): -4000.0,
+                (14, 8): -4000.0, (14, 9): -3500.0, (14, 10): -4000.0, (14, 11): -4000.0,
+                (14, 12): -4000.0, (14, 13): -4000.0, (14, 14): -4000.0, (14, 15): -4000.0,
+                (31, 13): 4000.0, (20, 13): -14000.0, (16, 10): -4000.0, (16, 11): -4000.0,
+                (16, 12): -4000.0, (16, 13): -4000.0, (16, 14): -4000.0, (16, 15): -4000.0,
+                (4, 8): 1000.0, (15, 12): -4000.0, (8, 15): 500.0, (24, 13): 4000.0,
+                (26, 0): -2000.0, (19, 3): 500.0, (19, 5): -1000.0, (17, 4): 4000.0,
+                (23, 12): -9000.0, (23, 13): -9000.0, (23, 14): -9000.0, (23, 15): -9000.0,
+                (20, 8): -2000.0, (20, 9): -2000.0, (20, 10): -2000.0, (20, 11): -3000.0,
+                (20, 12): -15000.0, (20, 14): -15000.0, (20, 15): -15000.0, (28, 10): -2000.0,
+                (23, 11): -1000.0, (3, 0): 4000.0, (0, 7): -3000.0, (26, 10): -1000.0,
+                (2, 4): 2000.0, (5, 0): 4000.0, (5, 4): 8000.0, (18, 6): -8000.0,
+                (18, 7): -8000.0, (18, 8): -8000.0, (18, 9): -8000.0, (18, 10): -8000.0,
+                (18, 11): -8000.0, (18, 12): -8000.0, (18, 13): -8000.0, (18, 14): -8000.0,
+                (18, 15): -8000.0, (25, 13): -8000.0, (25, 14): -8000.0, (25, 15): -8000.0,
+                (31, 8): 2000.0, (31, 9): 2000.0, (31, 10): 2000.0, (31, 11): 2000.0,
+                (31, 12): 2000.0, (31, 14): 2000.0, (31, 15): 2000.0, (23, 0): -6000.0,
+                (29, 15): -500.0, (27, 12): -500.0, (23, 10): 4000.0, (8, 4): -12000.0,
+            }
+            d_fl = {
+                (5, 13): 3000.0, (20, 12): 3000.0, (23, 12): 1000.0, (6, 3): -6000.0,
+                (27, 14): 2000.0, (22, 2): 1000.0, (29, 12): 10000.0, (6, 2): -2000.0,
+                (21, 14): 1000.0, (28, 14): -10000.0, (25, 14): 2000.0,
+            }
+            d_ld = {
+                (15, 5): 6000.0, (17, 4): -6000.0, (24, 10): -1000.0,
+            }
+            meta = build_generated(forest_height, n_nodes, batch_size, rounds, base_cfg)
+            nodes = meta["nodes"]
+            nn = len(nodes)
+            height = meta["height"]
+            extra = meta["extra"]
+            maxb = (SCRATCH_SIZE - meta["sp"]) // VLEN
+            score = [
+                float(height[u]) + extra.get(u, 0.0) + (
+                    P0[nd.vec] + (Q0[nd.rnd] if nd.rnd is not None and nd.rnd >= 0 else 0.0)
+                    if nd.vec >= 0 else 0.0
+                )
+                for u, nd in enumerate(nodes)
+            ]
+            rev_succs = [[] for _ in range(nn)]
+            for u, lst in enumerate(meta["succs"]):
+                for v, lat in lst:
+                    rev_succs[v].append((u, lat))
+            meta_rev = dict(meta)
+            meta_rev["succs"] = rev_succs
+            meta_rev["pred_count"] = [len(meta["succs"][u]) for u in range(nn)]
+            jcfg = dict(base_cfg)
+            jcfg["nosplit_vecs"] = ()
+            jcfg["mand_after_t"] = 99999
+            jcfg["max_opt_flow"] = 99999
+            jcfg["hard_cap_opt"] = False
+            sc = run_schedule(meta, score, base_cfg)
+            best_sc = sc if sc["K"] <= maxb else None
+            base_fs = list(score)
+            cur = sc
+            for _ in range(10):
+                rscore = [cur["end"][u] * 1000.0 + score[u] * 1e-3 for u in range(nn)]
+                sr = run_schedule(meta_rev, rscore, jcfg)
+                Lr = sr["n_cycles"]
+                fscore = [-(Lr - 1 - sr["end"][u]) * 1000.0 + score[u] * 1e-3 for u in range(nn)]
+                sf = run_schedule(meta, fscore, base_cfg)
+                if sf["K"] <= maxb and (best_sc is None or sf["n_cycles"] < best_sc["n_cycles"]):
+                    best_sc = sf
+                    base_fs = list(fscore)
+                cur = sf
+            fs = list(base_fs)
+            for u, nd in enumerate(nodes):
+                if nd.vec >= 0 and nd.rnd is not None and nd.rnd >= 0:
+                    key = (nd.vec, nd.rnd)
+                    dv = d_vr.get(key, 0.0)
+                    if dv:
+                        fs[u] += dv
+                    if nd.kind == "fixed" and nd.engine == "flow":
+                        df = d_fl.get(key, 0.0)
+                        if df:
+                            fs[u] += df
+                    elif nd.kind == "fixed" and nd.engine == "load":
+                        dl = d_ld.get(key, 0.0)
+                        if dl:
+                            fs[u] += dl
+            sched = run_schedule(meta, fs, hot_cfg)
         else:
             cfg = {
                 "K15": min(9, nvec),
                 "flow_policy": "mand_first",
                 "flex_bias": 0.0,
-                "justify_iters": 0,
             }
-        meta = build_generated(forest_height, n_nodes, batch_size, rounds, cfg)
-        Pv = cfg.get("P")
-        Qv = cfg.get("Q")
-        if Pv is not None:
-            meta["P_vec"] = Pv
-            nodes = meta["nodes"]
-            nn = len(nodes)
-            height = meta["height"]
-            extra = meta["extra"]
-            score = [0.0] * nn
-            setup_bonus = cfg.get("setup_bonus", 0.0)
-            Pmat = cfg.get("P_matrix")
-            P_load = cfg.get("P_load")
-            Q_load = cfg.get("Q_load")
-            R_boost = cfg.get("R_boost")
-            R_load_boost = cfg.get("R_load_boost")
-            addr_boost = cfg.get("addr_boost", 0.0)
-            for u in range(nn):
-                nd = nodes[u]
-                s = height[u] + extra.get(u, 0.0)
-                if nd.tag == "addr":
-                    s += addr_boost
-                is_load = (nd.kind == "fixed" and nd.engine == "load")
-                if nd.vec >= 0:
-                    if nd.rnd is not None and nd.rnd >= 0:
-                        if is_load and P_load is not None:
-                            s += P_load[nd.vec]
-                        elif Pmat is not None and nd.rnd < len(Pmat):
-                            s += Pmat[nd.rnd][nd.vec]
-                        elif nd.vec < len(Pv):
-                            s += Pv[nd.vec]
-                        if is_load and Q_load is not None:
-                            s += Q_load[nd.rnd]
-                        elif nd.rnd < len(Qv):
-                            s += Qv[nd.rnd]
-                        if R_boost is not None and nd.rnd < len(R_boost):
-                            s += R_boost[nd.rnd]
-                        if is_load and R_load_boost is not None and nd.rnd < len(R_load_boost):
-                            s += R_load_boost[nd.rnd]
-                    else:
-                        if is_load and P_load is not None:
-                            s += P_load[nd.vec]
-                        elif nd.vec < len(Pv):
-                            s += Pv[nd.vec]
-                elif nd.vec < 0:
-                    s += setup_bonus
-                score[u] = s
-        else:
-            score = make_score(meta, alpha=cfg.get("alpha", 10.0), decay=cfg.get("decay", 0.0))
-        sched = run_schedule(meta, score, cfg)
-        justify_iters = int(cfg.get("justify_iters", 0))
-        if justify_iters > 0:
-            def make_rev_meta(m):
-                n = len(m["nodes"])
-                rev_succs = [[] for _ in range(n)]
-                for u, lst in enumerate(m["succs"]):
-                    for v, lat in lst:
-                        rev_succs[v].append((u, lat))
-                rev_pred = [len(m["succs"][u]) for u in range(n)]
-                m2 = dict(m)
-                m2["succs"] = rev_succs
-                m2["pred_count"] = rev_pred
-                return m2
-            meta_rev = make_rev_meta(meta)
-            best_sched = sched
-            best_n = sched["n_cycles"]
-            cur = sched
-            jcfg = dict(cfg)
-            jcfg["flow_policy"] = cfg.get("justify_flow_policy", "mand_first")
-            if "justify_flex_bias" in cfg:
-                jcfg["flex_bias"] = cfg["justify_flex_bias"]
-            if "justify_budget_bias" in cfg:
-                jcfg["budget_bias"] = cfg["justify_budget_bias"]
-            for it in range(justify_iters):
-                rscore = [cur["end"][u] * 1000.0 + score[u] * 1e-3 for u in range(len(meta["nodes"]))]
-                sched_r = run_schedule(meta_rev, rscore, jcfg)
-                Lr = sched_r["n_cycles"]
-                fscore = [-(Lr - 1 - sched_r["end"][u]) * 1000.0 + score[u] * 1e-3 for u in range(len(meta["nodes"]))]
-                sched_f = run_schedule(meta, fscore, jcfg)
-                nf = sched_f["n_cycles"]
-                _maxb = (SCRATCH_SIZE - meta["sp"]) // VLEN
-                if nf < best_n and sched_f["K"] <= _maxb:
-                    best_sched = sched_f; best_n = nf
-                cur = sched_f
-        sched = best_sched if justify_iters > 0 else sched
+            meta = build_generated(forest_height, n_nodes, batch_size, rounds, cfg)
+            score = make_score(meta, alpha=10.0, decay=0.0)
+            sched = run_schedule(meta, score, cfg)
         ok, _ = materialize(self, meta, sched)
         if ok:
             return
