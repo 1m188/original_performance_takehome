@@ -157,6 +157,9 @@ class KernelBuilder:
                 r_last4 = rounds - 1
                 for v in range(min(K15, nvec)):
                     conv_set.add((v, r_last4))
+            if cfg.get("conv_r4_vectors") is not None and 4 in depth4_rounds:
+                for v in cfg["conv_r4_vectors"]:
+                    conv_set.add((int(v), 4))
             conv_set = {(v, r) for (v, r) in conv_set if r in depth4_rounds}
 
             need_d4_node = bool(depth4_rounds)
@@ -202,7 +205,7 @@ class KernelBuilder:
             val_regs = [new_reg(alloc(VLEN)) for _ in range(nvec)]
             k_regs = [new_reg(alloc(VLEN)) for _ in range(nvec)]
 
-            raw_vals = list(HASH_SCALAR_VALS) + [1, 2, 4, 6, 8, 15, -2, -4, -8]
+            raw_vals = list(HASH_SCALAR_VALS) + [1, 2, 4, 6, 8, 15, -2, -4, -8, -16]
             scalar_vals = []
             for v in raw_vals:
                 if v not in scalar_vals:
@@ -220,6 +223,7 @@ class KernelBuilder:
                 p_base4_p8 = alloc(1)
                 p_addr4_hi = alloc(1)
                 p_addr4_lo = alloc(1)
+                p_addr5_hi = s_tmp
 
             required_vec_vals = list(HASH_SCALAR_VALS) + [1, 2]
             if need_runtime_consts:
@@ -236,8 +240,13 @@ class KernelBuilder:
                 vc_2mP = new_reg(alloc(VLEN))
                 vc_addr4_hi = new_reg(alloc(VLEN))
                 vc_addr4_lo = new_reg(alloc(VLEN))
+                need_r4_inv = any(r == 4 for (_, r) in conv_set)
+                vc_addr5_hi = new_temp() if need_r4_inv else None
+                vc_neg16 = new_temp() if need_r4_inv else None
             else:
                 vc_1mP = vc_2mP = vc_addr4_hi = vc_addr4_lo = None
+                need_r4_inv = False
+                vc_addr5_hi = vc_neg16 = None
 
             # Dynamic-lifetime vector constants (colored by register allocator)
             mux_depth_max = min(3, forest_height)
@@ -388,6 +397,16 @@ class KernelBuilder:
                 n4 = emit_flex("+", dest_reg, ("r", t3), ("r", b3_reg), rnd=rnd)
                 n1.tag = n2.tag = n3.tag = n4.tag = "addr"
 
+            def emit_addr5_base(dest_reg, ib0_reg, ib1_reg, ib2_reg, ib3_reg, rnd):
+                t1 = new_temp()
+                n1 = emit_madd(t1, ib0_reg, vc_neg16, vc_addr5_hi, rnd=rnd)
+                t2 = new_temp()
+                n2 = emit_madd(t2, ib1_reg, vec_const[-8], t1, rnd=rnd)
+                t3 = new_temp()
+                n3 = emit_madd(t3, ib2_reg, vec_const[-4], t2, rnd=rnd)
+                n4 = emit_madd(dest_reg, ib3_reg, vec_const[-2], t3, rnd=rnd)
+                n1.tag = n2.tag = n3.tag = n4.tag = "addr"
+
             def emit_value_addrs():
                 nblocks = (nvec + VLEN - 1) // VLEN
                 addr_regs = [new_temp() for _ in range(nblocks)]
@@ -450,6 +469,10 @@ class KernelBuilder:
             extra[n_4097.id] = 200000.0
             n_c0 = emit_add_imm(sa[0x7ED55D16], s_zero, 0x7ED55D16, vec=-1, rnd=-1)
             extra[n_c0.id] = 199000.0
+            use_flow_c1 = bool(cfg.get("flow_c1", False))
+            if use_flow_c1:
+                n_c1 = emit_add_imm(sa[0xC761C23C], s_zero, 0xC761C23C, vec=-1, rnd=-1)
+                extra[n_c1.id] = 198000.0
             n_s1 = emit_alu("==", sa[1], s_zero, s_zero, vec=-1, rnd=-1)
             extra[n_s1.id] = 190000.0
             n_s2 = emit_alu("+", sa[2], sa[1], sa[1], vec=-1, rnd=-1)
@@ -473,9 +496,11 @@ class KernelBuilder:
             emit_alu("-", sa[-2], s_zero, sa[2], vec=-1, rnd=-1)
             emit_alu("-", sa[-4], s_zero, sa[4], vec=-1, rnd=-1)
             emit_alu("-", sa[-8], s_zero, sa[8], vec=-1, rnd=-1)
+            if need_r4_inv:
+                emit_alu("-", sa[-16], s_zero, sa[16], vec=-1, rnd=-1)
 
             for v in BIG_HASH_VALS:
-                if v == 0x7ED55D16:
+                if v == 0x7ED55D16 or (use_flow_c1 and v == 0xC761C23C):
                     continue
                 const_load_nodes[v] = emit_load_const(sa[v], v)
             p_forest_load_node = emit_load_scalar(p_forest, sa[4], vec=-1, rnd=-1)
@@ -488,6 +513,9 @@ class KernelBuilder:
                 emit_alu("+", p_base4_p8, p_base4, sa[8], vec=-1, rnd=-1)
                 emit_alu("+", p_addr4_hi, p_base4_p8, sa[6], vec=-1, rnd=-1)
                 emit_alu("-", p_addr4_lo, p_addr4_hi, sa[8], vec=-1, rnd=-1)
+                if need_r4_inv:
+                    emit_alu("+", p_addr5_hi, p_addr4_hi, sa[16], vec=-1, rnd=-1)
+                    emit_alu("+", p_addr5_hi, p_addr5_hi, sa[16], vec=-1, rnd=-1)
 
             tree_low = new_temp()
             tree_low_node = emit_vload(tree_low, p_forest, vec=-1, rnd=-1)
@@ -513,6 +541,9 @@ class KernelBuilder:
                 emit_vbroadcast(vc_2mP, s_2mP, vec=-1, rnd=-1)
                 emit_vbroadcast(vc_addr4_hi, p_addr4_hi, vec=-1, rnd=-1)
                 emit_vbroadcast(vc_addr4_lo, p_addr4_lo, vec=-1, rnd=-1)
+                if need_r4_inv:
+                    emit_vbroadcast(vc_addr5_hi, p_addr5_hi, vec=-1, rnd=-1)
+                    emit_vbroadcast(vc_neg16, sa[-16], vec=-1, rnd=-1)
 
             # Pre-XOR cached tree nodes with C5 = 0xB55A4F09 to fold stage-5 XOR
             nd_t0 = emit_vbroadcast(tree_consts[0], (tree_low, 0), vec=-1, rnd=-1)
@@ -576,7 +607,12 @@ class KernelBuilder:
             add_load_order(p_values_load_node)
             add_load_order(tree_low_node)
             add_load_order(val_load_nodes[0])
-            for vi, cv in [(1, C5), (2, 0xC761C23C), (3, 0x165667B1), (4, 0xD3A2646C), (5, 0xFD7046C5)]:
+            lo_pairs = (
+                [(1, 0xC761C23C), (2, 0x165667B1), (3, 0xD3A2646C), (4, 0xFD7046C5), (5, C5)]
+                if cfg.get("reorder_c1", False)
+                else [(1, C5), (2, 0xC761C23C), (3, 0x165667B1), (4, 0xD3A2646C), (5, 0xFD7046C5)]
+            )
+            for vi, cv in lo_pairs:
                 if vi < nvec:
                     add_load_order(val_load_nodes[vi])
                 if cv in const_load_nodes:
@@ -727,6 +763,8 @@ class KernelBuilder:
                                 emit_vselect(rr[idx], ib2, q[idx], q[2 + idx], rnd=r)
                             node = new_temp()
                             emit_vselect(node, b3, rr[0], rr[1], rnd=r)
+                            if not last:
+                                emit_addr5_base(k, k, ib1, ib2, b3, r)
                         else:
                             emit_addr4(k, k, ib1, ib2, b3, r)
                             node = new_temp()
@@ -753,6 +791,11 @@ class KernelBuilder:
                     elif depth == 3:
                         b3 = new_temp()
                         emit_flex("&", b3, ("r", val), ("c", 1), rnd=r)
+                    elif depth == 4 and (i, r) in conv_set:
+                        vb = new_temp()
+                        nb = emit_flex("&", vb, ("r", val), ("c", 1), rnd=r)
+                        na = emit_flex("+", k, ("r", k), ("r", vb), rnd=r)
+                        nb.tag = na.tag = "addr"
                     else:
                         vb = new_temp()
                         nb = emit_flex("&", vb, ("r", val), ("c", 1), rnd=r)
@@ -1353,18 +1396,31 @@ class KernelBuilder:
                 K=K, reg_block=reg_block, n_cycles=len(bundles),
             )
 
-        def run_fbj(meta, meta_rev, score, cfg, jcfg, maxb, fbj_rounds=10):
+        def run_fbj(meta, meta_rev, base_score, init_score, cfg, jcfg, maxb, fbj_rounds=10, setup_loads=()):
             nn = len(meta["nodes"])
-            cur = run_schedule(meta, score, cfg)
+            extra = meta["extra"]
+            def pin(s):
+                if not setup_loads:
+                    return list(s)
+                o = list(s)
+                for u in setup_loads:
+                    o[u] = 1e8 + extra.get(u, 0.0)
+                return o
+            cur_s = pin(init_score)
+            cur = run_schedule(meta, cur_s, cfg)
             best_sc = cur if cur["K"] <= maxb else None
-            best_fs = list(score)
+            best_fs = list(cur_s)
             for _ in range(fbj_rounds):
-                rscore = [cur["end"][u] * 1000.0 + score[u] * 1e-3 for u in range(nn)]
+                rscore = [cur["end"][u] * 1000.0 + base_score[u] * 1e-3 for u in range(nn)]
                 sr = run_schedule(meta_rev, rscore, jcfg)
                 Lr = sr["n_cycles"]
-                fscore = [-(Lr - 1 - sr["end"][u]) * 1000.0 + score[u] * 1e-3 for u in range(nn)]
+                fscore = pin([-(Lr - 1 - sr["end"][u]) * 1000.0 + base_score[u] * 1e-3 for u in range(nn)])
                 sf = run_schedule(meta, fscore, cfg)
-                if sf["K"] <= maxb and (best_sc is None or sf["n_cycles"] < best_sc["n_cycles"]):
+                if sf["K"] <= maxb and (
+                    best_sc is None
+                    or sf["n_cycles"] < best_sc["n_cycles"]
+                    or (sf["n_cycles"] == best_sc["n_cycles"] and sf["K"] < best_sc["K"])
+                ):
                     best_sc = sf
                     best_fs = list(fscore)
                 cur = sf
@@ -1417,16 +1473,18 @@ class KernelBuilder:
         is_hot = (forest_height == 10 and rounds == 16 and nvec == 32)
         if is_hot:
             base_cfg = {
-                "K15": 21,
-                "conv_last_vectors": list(range(20)) + [31],
+                "conv_r4_vectors": [28, 29, 30, 31],
+                "conv_last_vectors": list(range(14)) + [31],
                 "spec_vecs": (0,),
+                "flow_c1": True,
+                "reorder_c1": True,
                 "early_madd_vecs": (),
                 "d1_madd_vecs": (),
-                "dual_leaf_d1": True,
-                "dual_leaf_d2": True,
+                "dual_leaf_d1": False,
+                "dual_leaf_d2": False,
                 "dual_leaf_d3": True,
                 "dual_leaf_d4": True,
-                "flow_val_addrs": 14,
+                "flow_val_addrs": 4,
                 "d0_alu_vecs": (0, 1, 2, 3),
                 "flow_policy": "dynbudget_score",
                 "budget_bias": 20.0,
@@ -1441,8 +1499,10 @@ class KernelBuilder:
             }
             hot_cfg = dict(base_cfg)
             hot_cfg.update({
-                "budget_bias": -30.0,
-                "flex_bias": 3.0,
+                "budget_bias": -20.0,
+                "flex_bias": 4.0,
+                "tail_fb": 6.0,
+                "tail_fb_t": 955,
                 "flow_q_min": 0,
                 "dual_pen": 0.0,
             })
@@ -1452,6 +1512,7 @@ class KernelBuilder:
             height = meta["height"]
             extra = meta["extra"]
             maxb = (SCRATCH_SIZE - meta["sp"]) // VLEN
+            setup_loads = tuple(u for u, nd in enumerate(nodes) if nd.engine == "load" and nd.vec < 0)
             score = [
                 float(height[u]) + extra.get(u, 0.0) + (
                     20.0 * (nvec - 1 - nd.vec) * (1.0 - 0.85 * (nd.rnd / 15.0))
@@ -1471,8 +1532,8 @@ class KernelBuilder:
             jcfg["flow_q_min"] = 0
             jcfg["dual_pen"] = 0.0
 
-            _, fs1 = run_fbj(meta, meta_rev, score, base_cfg, jcfg, maxb, fbj_rounds=10)
-            sched, _ = run_fbj(meta, meta_rev, fs1, hot_cfg, jcfg, maxb, fbj_rounds=12)
+            _, fs1 = run_fbj(meta, meta_rev, score, score, base_cfg, jcfg, maxb, fbj_rounds=2, setup_loads=setup_loads)
+            sched, _ = run_fbj(meta, meta_rev, score, fs1, hot_cfg, jcfg, maxb, fbj_rounds=4, setup_loads=setup_loads)
         else:
             cfg = {
                 "K15": min(9, nvec),
