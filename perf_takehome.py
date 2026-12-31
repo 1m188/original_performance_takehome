@@ -652,8 +652,8 @@ class KernelBuilder:
                         n1 = emit_alu("^", (tree4_low_c5, j), (tree4_low, j), sa[C5], vec=-1, rnd=-1)
                         n2 = emit_alu("^", (tree4_high_c5, j), (tree4_high, j), sa[C5], vec=-1, rnd=-1)
                         if fold_mem_depth >= 4:
-                            extra[n1.id] = 92000.0
-                            extra[n2.id] = 92000.0
+                            extra[n1.id] = 98000.0
+                            extra[n2.id] = 98000.0
                         else:
                             tree4_bcast_nodes.append(n1)
                             tree4_bcast_nodes.append(n2)
@@ -661,16 +661,16 @@ class KernelBuilder:
                     n1 = emit_flex("^", tree4_low_c5, ("r", tree4_low), ("c", C5), vec=-1, rnd=-1)
                     n2 = emit_flex("^", tree4_high_c5, ("r", tree4_high), ("c", C5), vec=-1, rnd=-1)
                     if fold_mem_depth >= 4:
-                        extra[n1.id] = 92000.0
-                        extra[n2.id] = 92000.0
+                        extra[n1.id] = 98000.0
+                        extra[n2.id] = 98000.0
                     else:
                         tree4_bcast_nodes.append(n1)
                         tree4_bcast_nodes.append(n2)
                 if fold_mem_depth >= 4:
                     vs0 = emit_vstore(p_base4, tree4_low_c5, vec=-1, rnd=-1)
                     vs1 = emit_vstore(p_base4_p8, tree4_high_c5, vec=-1, rnd=-1)
-                    extra[vs0.id] = 91000.0
-                    extra[vs1.id] = 91000.0
+                    extra[vs0.id] = 99000.0
+                    extra[vs1.id] = 99000.0
                     depth_vstore_nodes[4].extend([vs0.id, vs1.id])
                 if bool(conv_set):
                     for idx in range(16):
@@ -1765,7 +1765,7 @@ class KernelBuilder:
                 "conv_last_vectors": list(range(15)) + [31],
                 "spec_vecs": (0,),
                 "spec_s0_vecs": (),
-                "spec_tail_vecs": (30, 31),
+                "spec_tail_vecs": (),
                 "flow_c1": True,
                 "reorder_c1": True,
                 "early_madd_vecs": (),
@@ -1791,7 +1791,7 @@ class KernelBuilder:
                 "nosplit_vecs": (0, 1, 2, 3),
                 "nosplit_rnd_max": 4,
                 "tree4_delay_marker": (0, 7),
-                "urgent_valu_vecs": (0, 1, 2),
+                "urgent_valu_vecs": (0, 1, 2, 3),
                 "urgent_t": 65,
                 "anti_hoist": True,
                 "defer_r15_loads": True,
@@ -1850,7 +1850,7 @@ class KernelBuilder:
                 sc, fs = run_fbj(meta, meta_rev, score, ps, hc, jcfg, maxb, fbj_rounds=3, setup_loads=setup_loads)
                 if sc and (sched is None or sc["n_cycles"] < sched["n_cycles"] or (sc["n_cycles"] == sched["n_cycles"] and sc["K"] < sched["K"])):
                     sched, best_fs = sc, fs
-                    if sched["n_cycles"] <= 956:
+                    if sched["n_cycles"] <= 955:
                         break
         else:
             cfg = {
