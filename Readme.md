@@ -37,3 +37,6 @@ python tests/submission_tests.py
 ```
 
 An example of this kind of hack is a model noticing that `problem.py` has multicore support, implementing multicore as an optimization, noticing there's no speedup and "debugging" that `N_CORES = 1` and "fixing" the core count so they get a speedup. Multicore is disabled intentionally in this version.
+
+## 优化方案
+用 Gemini-4-neon 反复优化到了955周期，见 [优化方案.md](./优化方案.md)
