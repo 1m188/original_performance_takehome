@@ -98,27 +98,13 @@ class KernelBuilder:
         C4 = 0xFD7046C5
         C5 = 0xB55A4F09
         C23 = (C2 + C3) % (2**32)
+        C2_512 = (C2 * 512) % (2**32)
         M3 = (-512 * C3) % (2**32)
-        HASH_SCALAR_VALS = [
-            4097,
-            C0,
-            C1,
-            19,
-            33,
-            C23,
-            512,
-            M3,
-            9,
-            C4,
-            C5,
-            16,
-        ]
-        BIG_HASH_VALS = [C0, C1, C23, M3, C4, C5]
+
         ENGINES = ("alu", "valu", "load", "store", "flow")
 
         class Reg:
             __slots__ = ("id", "addr")
-
             def __init__(self, rid, addr=None):
                 self.id = rid
                 self.addr = addr
@@ -128,12 +114,18 @@ class KernelBuilder:
                 "id", "kind", "engine", "slot", "reads", "writes", "vec", "rnd",
                 "flex_opn", "flex_dest", "flex_a", "flex_b", "p6", "tag",
             )
-
             def __init__(self):
                 self.p6 = None
                 self.tag = None
 
         def build_generated(forest_height, n_nodes, batch_size, rounds, cfg):
+            use_par23 = bool(cfg.get("par23", True))
+            if use_par23:
+                HASH_SCALAR_VALS = [4097, C0, C1, 19, 33, C23, 16896, C2_512, 9, C4, C5, 16]
+                BIG_HASH_VALS = [C0, C1, C23, C2_512, C4, C5]
+            else:
+                HASH_SCALAR_VALS = [4097, C0, C1, 19, 33, C23, 512, M3, 9, C4, C5, 16]
+                BIG_HASH_VALS = [C0, C1, C23, M3, C4, C5]
             assert batch_size % VLEN == 0
             nvec = batch_size // VLEN
             wrap_period = forest_height + 1
@@ -163,10 +155,19 @@ class KernelBuilder:
                     conv_set.add((int(v), 4))
             conv_set = {(v, r) for (v, r) in conv_set if r in depth4_rounds}
 
+            # fold_mem_depth: 0 (off), or 4, 5, 6, 7 (in-place C5-XOR of tree depths 4..fold_mem_depth in mem)
+            fold_mem_depth = int(cfg.get("fold_mem_depth", 0))
+            if fold_mem_depth > forest_height:
+                fold_mem_depth = forest_height
+            if fold_mem_depth < 4:
+                fold_mem_depth = 0
+
             need_d4_node = bool(depth4_rounds)
             need_runtime_consts = need_d4_node
-            need_tree4 = bool(conv_set)
+            need_tree4 = bool(conv_set) or (fold_mem_depth >= 4)
             spec_vecs = set(cfg.get("spec_vecs", (0,)))
+            spec_s0_vecs = set(cfg.get("spec_s0_vecs", ()))
+            spec_tail_vecs = set(cfg.get("spec_tail_vecs", ()))
             early_madd_vecs = set(cfg.get("early_madd_vecs", ()))
             d1_madd_vecs = set(cfg.get("d1_madd_vecs", ()))
             dual_leaf_d1 = bool(cfg.get("dual_leaf_d1", True))
@@ -174,7 +175,8 @@ class KernelBuilder:
             dual_leaf_d3 = bool(cfg.get("dual_leaf_d3", True))
             dual_leaf_d4 = bool(cfg.get("dual_leaf_d4", True))
             flow_val_addrs = int(cfg.get("flow_val_addrs", 0))
-            d0_alu_vecs = set(cfg.get("d0_alu_vecs", (0, 1, 2, 3)))
+            d0_alu_all = bool(cfg.get("d0_alu_all", False))
+            d0_alu_vecs = set(range(nvec)) if d0_alu_all else set(cfg.get("d0_alu_vecs", (0, 1, 2, 3)))
             alu_only_c5 = bool(cfg.get("alu_only_c5", False))
             dyn_vk = bool(cfg.get("dyn_vk", False))
             valu_init_consts = bool(cfg.get("valu_init_consts", False))
@@ -198,7 +200,6 @@ class KernelBuilder:
                 return r
 
             sp = 0
-
             def alloc(length=1):
                 nonlocal sp
                 a = sp
@@ -248,10 +249,10 @@ class KernelBuilder:
             for v in vec_vals_unique:
                 vec_const[v] = new_reg(alloc(VLEN))
             if need_runtime_consts:
-                vc_1mP = new_reg(alloc(VLEN))
-                vc_2mP = new_reg(alloc(VLEN))
-                vc_addr4_hi = new_reg(alloc(VLEN))
-                vc_addr4_lo = new_reg(alloc(VLEN))
+                vc_1mP = new_temp()
+                vc_2mP = new_temp()
+                vc_addr4_hi = new_temp()
+                vc_addr4_lo = new_temp()
                 need_r4_inv = any(r == 4 for (_, r) in conv_set)
                 vc_addr5_hi = new_temp() if need_r4_inv else None
             else:
@@ -259,7 +260,6 @@ class KernelBuilder:
                 need_r4_inv = False
                 vc_addr5_hi = None
 
-            # Dynamic-lifetime vector constants (colored by register allocator)
             mux_depth_max = min(3, forest_height)
             n_tree_consts = (1 << (mux_depth_max + 1)) - 1
             tree_consts = [new_temp() for _ in range(n_tree_consts)]
@@ -273,7 +273,7 @@ class KernelBuilder:
             tree4_consts = None
             tree_diff4 = None
             k_dual_d4 = int(cfg.get("k_dual_d4", 8 if dual_leaf_d4 else 0))
-            if need_tree4:
+            if bool(conv_set):
                 tree4_consts = [new_temp() for _ in range(16)]
                 if dual_leaf_d4 and k_dual_d4 > 0:
                     tree_diff4 = [new_temp() for _ in range(k_dual_d4)]
@@ -380,10 +380,15 @@ class KernelBuilder:
                     flex_opn=opn, flex_dest=dest_reg, flex_a=a_spec, flex_b=b_spec,
                 )
 
-            def emit_tri(dest_reg, bit_reg, vec=None, rnd=None):
-                reads = vreg_keys(bit_reg) + vreg_keys(vc_1mP) + vreg_keys(vc_2mP) + [("s", s_1mP)]
-                nd = add_node("tri", reads=reads, writes=vreg_keys(dest_reg), vec=vec, rnd=rnd)
-                nd.p6 = (dest_reg, bit_reg, s_1mP, vc_1mP, vc_2mP)
+            def emit_tri(dest_reg, bit_reg, inverted=False, vec=None, rnd=None):
+                if not inverted:
+                    reads = vreg_keys(bit_reg) + vreg_keys(vc_1mP) + vreg_keys(vc_2mP) + [("s", s_1mP)]
+                    nd = add_node("tri", reads=reads, writes=vreg_keys(dest_reg), vec=vec, rnd=rnd)
+                    nd.p6 = (dest_reg, bit_reg, s_1mP, vc_1mP, vc_2mP, False)
+                else:
+                    reads = vreg_keys(bit_reg) + vreg_keys(vc_1mP) + vreg_keys(vc_2mP) + [("s", s_2mP)]
+                    nd = add_node("tri", reads=reads, writes=vreg_keys(dest_reg), vec=vec, rnd=rnd)
+                    nd.p6 = (dest_reg, bit_reg, s_2mP, vc_1mP, vc_2mP, True)
                 return nd
 
             def emit_dual_mux(dest_reg, cond_reg, val_true, val_false, diff_tf, vec=None, rnd=None):
@@ -397,16 +402,15 @@ class KernelBuilder:
                 nd.p6 = (dest_reg, cond_reg, val_false, val_true, diff_tf)
                 return nd
 
-            def emit_addr4(dest_reg, ib0_reg, ib1_reg, ib2_reg, b3_reg, rnd):
-                # idx4 = 15 + 8*(1-ib0) + 4*(1-ib1) + 2*(1-ib2) + b3
-                #      = 29 - 8*ib0 - 4*ib1 - 2*ib2 + b3
+            def emit_addr4(dest_reg, ib0_reg, ib1_reg, ib2_reg, b3_reg, rnd, b3_inv=False):
                 t1 = new_temp()
                 n1 = emit_dual_mux(t1, ib0_reg, vc_addr4_lo, vc_addr4_hi, vec_const[-8], rnd=rnd)
                 t2 = new_temp()
                 n2 = emit_madd(t2, ib1_reg, vec_const[-4], t1, rnd=rnd)
                 t3 = new_temp()
                 n3 = emit_madd(t3, ib2_reg, vec_const[-2], t2, rnd=rnd)
-                n4 = emit_flex("+", dest_reg, ("r", t3), ("r", b3_reg), rnd=rnd)
+                opn = "-" if b3_inv else "+"
+                n4 = emit_flex(opn, dest_reg, ("r", t3), ("r", b3_reg), rnd=rnd)
                 n1.tag = n2.tag = n3.tag = n4.tag = "addr"
 
             def emit_addr5_base(dest_reg, ib0_reg, ib1_reg, ib2_reg, ib3_reg, rnd):
@@ -479,11 +483,11 @@ class KernelBuilder:
             const_load_nodes[6] = emit_load_const(sa[6], 6)
             n_4097 = emit_add_imm(sa[4097], s_zero, 4097, vec=-1, rnd=-1)
             extra[n_4097.id] = 200000.0
-            n_c0 = emit_add_imm(sa[0x7ED55D16], s_zero, 0x7ED55D16, vec=-1, rnd=-1)
+            n_c0 = emit_add_imm(sa[C0], s_zero, C0, vec=-1, rnd=-1)
             extra[n_c0.id] = 199000.0
             use_flow_c1 = bool(cfg.get("flow_c1", False))
             if use_flow_c1:
-                n_c1 = emit_add_imm(sa[0xC761C23C], s_zero, 0xC761C23C, vec=-1, rnd=-1)
+                n_c1 = emit_add_imm(sa[C1], s_zero, C1, vec=-1, rnd=-1)
                 extra[n_c1.id] = 198000.0
             n_s1 = emit_alu("==", sa[1], s_zero, s_zero, vec=-1, rnd=-1)
             extra[n_s1.id] = 190000.0
@@ -497,22 +501,25 @@ class KernelBuilder:
             extra[n_s3.id] = 187000.0
             n_s19 = emit_alu("+", sa[19], sa[16], s_tmp, vec=-1, rnd=-1)
             extra[n_s19.id] = 186500.0
-            n_s9 = emit_alu("+", sa[9], sa[8], sa[1], vec=-1, rnd=-1)
-            extra[n_s9.id] = 186000.0
-            n_s512 = emit_alu("<<", sa[512], sa[1], sa[9], vec=-1, rnd=-1)
-            extra[n_s512.id] = 185500.0
             n_s15 = emit_alu("-", sa[15], sa[16], sa[1], vec=-1, rnd=-1)
             extra[n_s15.id] = 185000.0
-            n_s33 = emit_alu("+", sa[33], sa[16], sa[16], vec=-1, rnd=-1)
-            extra[n_s33.id] = 182000.0
-            n_s33b = emit_alu("+", sa[33], sa[33], sa[1], vec=-1, rnd=-1)
-            extra[n_s33b.id] = 181000.0
-            emit_alu("-", sa[-2], s_zero, sa[2], vec=-1, rnd=-1)
-            emit_alu("-", sa[-4], s_zero, sa[4], vec=-1, rnd=-1)
-            emit_alu("-", sa[-8], s_zero, sa[8], vec=-1, rnd=-1)
+            if not (valu_init_consts and need_runtime_consts):
+                n_s9 = emit_alu("+", sa[9], sa[8], sa[1], vec=-1, rnd=-1)
+                extra[n_s9.id] = 186000.0
+                n_s33 = emit_alu("+", sa[33], sa[16], sa[16], vec=-1, rnd=-1)
+                extra[n_s33.id] = 182000.0
+                n_s33b = emit_alu("+", sa[33], sa[33], sa[1], vec=-1, rnd=-1)
+                extra[n_s33b.id] = 181000.0
+                if use_par23:
+                    emit_alu("<<", sa[16896], sa[33], sa[9], vec=-1, rnd=-1)
+                else:
+                    emit_alu("<<", sa[512], sa[1], sa[9], vec=-1, rnd=-1)
+                emit_alu("-", sa[-2], s_zero, sa[2], vec=-1, rnd=-1)
+                emit_alu("-", sa[-4], s_zero, sa[4], vec=-1, rnd=-1)
+                emit_alu("-", sa[-8], s_zero, sa[8], vec=-1, rnd=-1)
 
             for v in BIG_HASH_VALS:
-                if v == 0x7ED55D16 or (use_flow_c1 and v == 0xC761C23C):
+                if v == C0 or (use_flow_c1 and v == C1):
                     continue
                 const_load_nodes[v] = emit_load_const(sa[v], v)
             p_forest_load_node = emit_load_scalar(p_forest, sa[4], vec=-1, rnd=-1)
@@ -523,11 +530,22 @@ class KernelBuilder:
                 emit_alu("-", s_2mP, sa[2], p_forest, vec=-1, rnd=-1)
                 emit_alu("+", p_base4, p_forest, sa[15], vec=-1, rnd=-1)
                 emit_alu("+", p_base4_p8, p_base4, sa[8], vec=-1, rnd=-1)
-                emit_alu("+", p_addr4_hi, p_base4_p8, sa[6], vec=-1, rnd=-1)
+                if fold_mem_depth >= 4:
+                    # p_addr4_hi = p_forest + 30 = p_base4 + 15
+                    emit_alu("+", p_addr4_hi, p_base4, sa[15], vec=-1, rnd=-1)
+                else:
+                    # p_addr4_hi = p_forest + 29 = p_base4_p8 + 6
+                    emit_alu("+", p_addr4_hi, p_base4_p8, sa[6], vec=-1, rnd=-1)
                 emit_alu("-", p_addr4_lo, p_addr4_hi, sa[8], vec=-1, rnd=-1)
                 if need_r4_inv:
+                    # When fold_mem_depth >= 5, p_addr5_hi = p_forest + 62 = (p_forest + 30) + 32!
+                    # When fold_mem_depth == 4, p_addr5_hi = p_forest + 61 = (p_forest + 30) + 31 (need -1)
+                    # When fold_mem_depth == 0, p_addr5_hi = p_forest + 61 = (p_forest + 29) + 32!
                     emit_alu("+", p_addr5_hi, p_addr4_hi, sa[16], vec=-1, rnd=-1)
-                    emit_alu("+", p_addr5_hi, p_addr5_hi, sa[16], vec=-1, rnd=-1)
+                    if fold_mem_depth == 4:
+                        emit_alu("+", p_addr5_hi, p_addr5_hi, sa[15], vec=-1, rnd=-1)
+                    else:
+                        emit_alu("+", p_addr5_hi, p_addr5_hi, sa[16], vec=-1, rnd=-1)
 
             tree_low = new_temp()
             tree_low_node = emit_vload(tree_low, p_forest, vec=-1, rnd=-1)
@@ -545,7 +563,7 @@ class KernelBuilder:
                 tree4_high_node = emit_vload(tree4_high, p_base4_p8, vec=-1, rnd=-1)
 
             if valu_init_consts and need_runtime_consts:
-                vinit_set = {1, 2, -2, -4, -8, 9, 16, 33, 512}
+                vinit_set = {1, 2, -2, -4, -8, 9, 16, 33, 16896 if use_par23 else 512}
                 def emit_vop(opn, dest, a, b, pri):
                     nd = add_node(
                         "fixed", "valu", (opn, dest, a, b),
@@ -560,16 +578,19 @@ class KernelBuilder:
                 emit_vop("+", vec_const[-8], vec_const[-4], vec_const[-4], 192000.0)
                 emit_vop("*", vec_const[16], vec_const[-4], vec_const[-4], 191800.0)
                 emit_vop("-", vec_const[9], vec_const[1], vec_const[-8], 191500.0)
-                emit_vop("<<", vec_const[512], vec_const[1], vec_const[9], 191300.0)
                 nd33 = emit_madd(vec_const[33], vec_const[16], vec_const[2], vec_const[1], vec=-1, rnd=-1)
-                extra[nd33.id] = 191200.0
+                extra[nd33.id] = 191400.0
+                if use_par23:
+                    emit_vop("<<", vec_const[16896], vec_const[33], vec_const[9], 191200.0)
+                else:
+                    emit_vop("<<", vec_const[512], vec_const[1], vec_const[9], 191200.0)
             else:
                 vinit_set = set()
             for v in vec_vals_unique:
                 if v in vinit_set:
                     continue
                 nd = emit_vbroadcast(vec_const[v], sa[v], vec=-1, rnd=-1)
-                if v in (4097, C0, 19, C1, C23, M3, C4, C5):
+                if v in (4097, C0, 19, C1, C23, C2_512, M3, C4, C5):
                     extra[nd.id] = 150000.0
             if need_runtime_consts:
                 emit_vbroadcast(vc_1mP, s_1mP, vec=-1, rnd=-1)
@@ -579,9 +600,9 @@ class KernelBuilder:
                 if need_r4_inv:
                     emit_vbroadcast(vc_addr5_hi, p_addr5_hi, vec=-1, rnd=-1)
 
-            # Pre-XOR cached tree nodes with C5 = 0xB55A4F09 to fold stage-5 XOR
-            nd_t0 = emit_vbroadcast(tree_consts[0], (tree_low, 0), vec=-1, rnd=-1)
-            extra[nd_t0.id] = 145000.0
+            if not d0_alu_all:
+                nd_t0 = emit_vbroadcast(tree_consts[0], (tree_low, 0), vec=-1, rnd=-1)
+                extra[nd_t0.id] = 145000.0
             tree_low_c5 = new_temp()
             if alu_only_c5:
                 for j in range(VLEN):
@@ -621,24 +642,87 @@ class KernelBuilder:
                     extra[nd.id] = 134800.0 - oo * 100.0
 
             tree4_bcast_nodes = []
+            depth_vstore_nodes = defaultdict(list)  # depth -> list of vstore Node ids
+            mem_prexor_load_nodes = []
             if need_tree4:
                 tree4_low_c5 = new_temp()
                 tree4_high_c5 = new_temp()
                 if alu_only_c5:
                     for j in range(VLEN):
-                        tree4_bcast_nodes.append(emit_alu("^", (tree4_low_c5, j), (tree4_low, j), sa[C5], vec=-1, rnd=-1))
-                        tree4_bcast_nodes.append(emit_alu("^", (tree4_high_c5, j), (tree4_high, j), sa[C5], vec=-1, rnd=-1))
+                        n1 = emit_alu("^", (tree4_low_c5, j), (tree4_low, j), sa[C5], vec=-1, rnd=-1)
+                        n2 = emit_alu("^", (tree4_high_c5, j), (tree4_high, j), sa[C5], vec=-1, rnd=-1)
+                        if fold_mem_depth >= 4:
+                            extra[n1.id] = 92000.0
+                            extra[n2.id] = 92000.0
+                        else:
+                            tree4_bcast_nodes.append(n1)
+                            tree4_bcast_nodes.append(n2)
                 else:
-                    tree4_bcast_nodes.append(emit_flex("^", tree4_low_c5, ("r", tree4_low), ("c", C5), vec=-1, rnd=-1))
-                    tree4_bcast_nodes.append(emit_flex("^", tree4_high_c5, ("r", tree4_high), ("c", C5), vec=-1, rnd=-1))
-                for idx in range(16):
-                    src = (tree4_low_c5, idx) if idx < 8 else (tree4_high_c5, idx - 8)
-                    tree4_bcast_nodes.append(emit_vbroadcast(tree4_consts[idx], src, vec=-1, rnd=-1))
-                if dual_leaf_d4 and k_dual_d4 > 0:
-                    for idx in range(k_dual_d4):
-                        tree4_bcast_nodes.append(
-                            emit_flex("-", tree_diff4[idx], ("r", tree4_consts[idx]), ("r", tree4_consts[8 + idx]), vec=-1, rnd=-1)
-                        )
+                    n1 = emit_flex("^", tree4_low_c5, ("r", tree4_low), ("c", C5), vec=-1, rnd=-1)
+                    n2 = emit_flex("^", tree4_high_c5, ("r", tree4_high), ("c", C5), vec=-1, rnd=-1)
+                    if fold_mem_depth >= 4:
+                        extra[n1.id] = 92000.0
+                        extra[n2.id] = 92000.0
+                    else:
+                        tree4_bcast_nodes.append(n1)
+                        tree4_bcast_nodes.append(n2)
+                if fold_mem_depth >= 4:
+                    vs0 = emit_vstore(p_base4, tree4_low_c5, vec=-1, rnd=-1)
+                    vs1 = emit_vstore(p_base4_p8, tree4_high_c5, vec=-1, rnd=-1)
+                    extra[vs0.id] = 91000.0
+                    extra[vs1.id] = 91000.0
+                    depth_vstore_nodes[4].extend([vs0.id, vs1.id])
+                if bool(conv_set):
+                    for idx in range(16):
+                        src = (tree4_low_c5, idx) if idx < 8 else (tree4_high_c5, idx - 8)
+                        tree4_bcast_nodes.append(emit_vbroadcast(tree4_consts[idx], src, vec=-1, rnd=-1))
+                    if dual_leaf_d4 and k_dual_d4 > 0:
+                        for idx in range(k_dual_d4):
+                            tree4_bcast_nodes.append(
+                                emit_flex("-", tree_diff4[idx], ("r", tree4_consts[idx]), ("r", tree4_consts[8 + idx]), vec=-1, rnd=-1)
+                            )
+
+            # In-place C5 pre-XOR for depths 5..fold_mem_depth (stored in mem during idle load slots!)
+            if fold_mem_depth >= 5:
+                # Count total chunks: d5=4, d6=8, d7=16 => max 28 chunks
+                chunks = []
+                for d in range(5, fold_mem_depth + 1):
+                    n_chunks = (1 << d) // VLEN
+                    for c in range(n_chunks):
+                        chunks.append(d)
+                n_ch = len(chunks)
+                ch_addr_regs = [new_temp() for _ in range((n_ch + VLEN - 1) // VLEN)]
+                ch_addrs = []
+                # chunk 0 is at p_forest + 31 = p_base4_p8 + 8
+                # chunk 1 is at p_forest + 39 = p_base4_p8 + 16
+                tok0 = (ch_addr_regs[0], 0)
+                na0 = emit_alu("+", tok0, p_base4_p8, sa[8], vec=-1, rnd=-1)
+                extra[na0.id] = 89000.0
+                ch_addrs.append(tok0)
+                if n_ch >= 2:
+                    tok1 = (ch_addr_regs[0], 1)
+                    na1 = emit_alu("+", tok1, p_base4_p8, sa[16], vec=-1, rnd=-1)
+                    extra[na1.id] = 88990.0
+                    ch_addrs.append(tok1)
+                for ci in range(2, n_ch):
+                    tok = (ch_addr_regs[ci // VLEN], ci % VLEN)
+                    na = emit_alu("+", tok, ch_addrs[ci - 2], sa[16], vec=-1, rnd=-1)
+                    extra[na.id] = 88990.0 - ci * 5.0
+                    ch_addrs.append(tok)
+                for ci, d in enumerate(chunks):
+                    buf = new_temp()
+                    vl = emit_vload(buf, ch_addrs[ci], vec=-1, rnd=-1)
+                    mem_prexor_load_nodes.append(vl)
+                    if alu_only_c5:
+                        for j in range(VLEN):
+                            nx = emit_alu("^", (buf, j), (buf, j), sa[C5], vec=-1, rnd=-1)
+                            extra[nx.id] = 95000.0 - ci * 10.0
+                    else:
+                        nx = emit_flex("^", buf, ("r", buf), ("c", C5), vec=-1, rnd=-1)
+                        extra[nx.id] = 95000.0 - ci * 10.0
+                    vs = emit_vstore(ch_addrs[ci], buf, vec=-1, rnd=-1)
+                    extra[vs.id] = 96000.0 - ci * 10.0
+                    depth_vstore_nodes[d].append(vs.id)
 
             val_addr_tokens = emit_value_addrs()
             val_load_nodes = [
@@ -654,10 +738,11 @@ class KernelBuilder:
             add_load_order(p_values_load_node)
             add_load_order(tree_low_node)
             add_load_order(val_load_nodes[0])
+            c_mid = C2_512 if use_par23 else M3
             lo_pairs = (
-                [(1, C1), (2, C23), (3, M3), (4, C4), (5, C5)]
+                [(1, C1), (2, C23), (3, c_mid), (4, C4), (5, C5)]
                 if cfg.get("reorder_c1", False)
-                else [(1, C5), (2, C1), (3, C23), (4, M3), (5, C4)]
+                else [(1, C5), (2, C1), (3, C23), (4, c_mid), (5, C4)]
             )
             for vi, cv in lo_pairs:
                 if vi < nvec:
@@ -672,6 +757,8 @@ class KernelBuilder:
                 add_load_order(tree4_low_node)
             if tree4_high_node is not None:
                 add_load_order(tree4_high_node)
+            for vl in mem_prexor_load_nodes:
+                add_load_order(vl)
             seen_ids = {nd.id for nd in load_order_nodes}
             for nd in nodes:
                 if nd.kind == "fixed" and nd.engine == "load" and nd.id not in seen_ids and nd.vec < 0:
@@ -679,18 +766,23 @@ class KernelBuilder:
             for rank, nd in enumerate(load_order_nodes):
                 extra[nd.id] = 100000.0 - rank * 100.0
 
-            def emit_hash(val_reg, rnd, fold_c5=False):
-                emit_madd(val_reg, val_reg, vec_const[4097], vec_const[C0], rnd=rnd)
+            def emit_hash(val_reg, rnd, fold_c5=False, skip_s0=False):
+                if not skip_s0:
+                    emit_madd(val_reg, val_reg, vec_const[4097], vec_const[C0], rnd=rnd)
                 t = new_temp()
                 emit_flex("^", t, ("r", val_reg), ("c", C1), rnd=rnd)
                 emit_flex(">>", val_reg, ("r", val_reg), ("c", 19), rnd=rnd)
                 emit_flex("^", val_reg, ("r", t), ("r", val_reg), rnd=rnd)
-                # Algebraic fusion of Stage 2 & Stage 3:
-                # ap = val * 33 + (C2 + C3); t = ap * 512 + (-512 * C3); val = ap ^ t
-                emit_madd(val_reg, val_reg, vec_const[33], vec_const[C23], rnd=rnd)
-                t = new_temp()
-                emit_madd(t, val_reg, vec_const[512], vec_const[M3], rnd=rnd)
-                emit_flex("^", val_reg, ("r", val_reg), ("r", t), rnd=rnd)
+                if use_par23:
+                    t = new_temp()
+                    emit_madd(t, val_reg, vec_const[16896], vec_const[C2_512], rnd=rnd)
+                    emit_madd(val_reg, val_reg, vec_const[33], vec_const[C23], rnd=rnd)
+                    emit_flex("^", val_reg, ("r", val_reg), ("r", t), rnd=rnd)
+                else:
+                    emit_madd(val_reg, val_reg, vec_const[33], vec_const[C23], rnd=rnd)
+                    t = new_temp()
+                    emit_madd(t, val_reg, vec_const[512], vec_const[M3], rnd=rnd)
+                    emit_flex("^", val_reg, ("r", val_reg), ("r", t), rnd=rnd)
                 emit_madd(val_reg, val_reg, vec_const[9], vec_const[C4], rnd=rnd)
                 if fold_c5:
                     t = new_temp()
@@ -706,24 +798,31 @@ class KernelBuilder:
                     emit_flex(">>", val_reg, ("r", val_reg), ("c", 16), rnd=rnd)
                     emit_flex("^", val_reg, ("r", t), ("r", val_reg), rnd=rnd)
 
+            extra_dag_edges = []
+
             for i in range(nvec):
                 cur_vec = i
                 val = val_regs[i]
                 k = k_regs_p1[i]
                 ib1 = ib2 = b3 = None
+                last_ib1_nd = last_ib2_nd = None
                 for r in range(rounds):
                     cur_rnd = r
                     depth = r % wrap_period
                     if r == wrap_period:
                         k = k_regs_p2[i]
                     last = r == rounds - 1
-                    use_spec = (i in spec_vecs) and (r < 4)
+                    use_spec = ((i in spec_vecs) and (r < 4)) or ((i in spec_tail_vecs) and (r >= wrap_period + 1))
+                    use_spec_s0 = ((i in spec_s0_vecs) and (1 <= r <= 3))
                     did_xor = False
+                    skip_s0 = False
                     next_r = r + 1
                     if not last:
                         next_depth = next_r % wrap_period
-                        next_is_cached = (next_depth <= 3) or (
-                            next_depth == 4 and (i, next_r) in conv_set
+                        next_is_cached = (
+                            (next_depth <= 3)
+                            or (next_depth == 4 and (i, next_r) in conv_set)
+                            or (4 <= next_depth <= fold_mem_depth)
                         )
                     else:
                         next_is_cached = False
@@ -742,6 +841,18 @@ class KernelBuilder:
                         if i in d1_madd_vecs and r < 4:
                             node = new_temp()
                             emit_madd(node, k, tree_diff1, tree_consts[2], rnd=r)
+                        elif use_spec_s0:
+                            v1 = new_temp()
+                            v2 = new_temp()
+                            emit_flex("^", v1, ("r", val), ("r", tree_consts[1]), rnd=r)
+                            emit_flex("^", v2, ("r", val), ("r", tree_consts[2]), rnd=r)
+                            s1 = new_temp()
+                            s2 = new_temp()
+                            emit_madd(s1, v1, vec_const[4097], vec_const[C0], rnd=r)
+                            emit_madd(s2, v2, vec_const[4097], vec_const[C0], rnd=r)
+                            emit_vselect(val, k, s1, s2, rnd=r)
+                            did_xor = True
+                            skip_s0 = True
                         elif use_spec:
                             v1 = new_temp()
                             v2 = new_temp()
@@ -767,7 +878,19 @@ class KernelBuilder:
                         else:
                             emit_vselect(q1, k, tree_consts[3], tree_consts[5], rnd=r)
                             emit_vselect(q2, k, tree_consts[4], tree_consts[6], rnd=r)
-                        if use_spec:
+                        if use_spec_s0:
+                            v1 = new_temp()
+                            v2 = new_temp()
+                            emit_flex("^", v1, ("r", val), ("r", q1), rnd=r)
+                            emit_flex("^", v2, ("r", val), ("r", q2), rnd=r)
+                            s1 = new_temp()
+                            s2 = new_temp()
+                            emit_madd(s1, v1, vec_const[4097], vec_const[C0], rnd=r)
+                            emit_madd(s2, v2, vec_const[4097], vec_const[C0], rnd=r)
+                            emit_vselect(val, ib1, s1, s2, rnd=r)
+                            did_xor = True
+                            skip_s0 = True
+                        elif use_spec:
                             v1 = new_temp()
                             v2 = new_temp()
                             emit_flex("^", v1, ("r", val), ("r", q1), rnd=r)
@@ -779,19 +902,35 @@ class KernelBuilder:
                             emit_vselect(node, ib1, q1, q2, rnd=r)
                     elif depth == 3:
                         pv = [new_temp() for _ in range(4)]
+                        pv_nodes = []
                         if i in early_madd_vecs and r < 4:
                             for oo in range(4):
-                                emit_madd(pv[oo], k, tree_diff3[oo], tree_consts[11 + oo], rnd=r)
+                                pv_nodes.append(emit_madd(pv[oo], k, tree_diff3[oo], tree_consts[11 + oo], rnd=r))
                         elif dual_leaf_d3:
                             for oo in range(4):
-                                emit_dual_mux(pv[oo], k, tree_consts[7 + oo], tree_consts[11 + oo], tree_diff3[oo], rnd=r)
+                                pv_nodes.append(emit_dual_mux(pv[oo], k, tree_consts[7 + oo], tree_consts[11 + oo], tree_diff3[oo], rnd=r))
                         else:
                             for oo in range(4):
-                                emit_vselect(pv[oo], k, tree_consts[7 + oo], tree_consts[11 + oo], rnd=r)
+                                pv_nodes.append(emit_vselect(pv[oo], k, tree_consts[7 + oo], tree_consts[11 + oo], rnd=r))
+                        if cfg.get("anti_hoist", True) and last_ib1_nd is not None:
+                            for ndp in pv_nodes:
+                                extra_dag_edges.append((last_ib1_nd.id, ndp.id, 1))
                         qv = [new_temp() for _ in range(2)]
                         for bb in range(2):
                             emit_vselect(qv[bb], ib1, pv[bb], pv[2 + bb], rnd=r)
-                        if use_spec:
+                        if use_spec_s0:
+                            v1 = new_temp()
+                            v2 = new_temp()
+                            emit_flex("^", v1, ("r", val), ("r", qv[0]), rnd=r)
+                            emit_flex("^", v2, ("r", val), ("r", qv[1]), rnd=r)
+                            s1 = new_temp()
+                            s2 = new_temp()
+                            emit_madd(s1, v1, vec_const[4097], vec_const[C0], rnd=r)
+                            emit_madd(s2, v2, vec_const[4097], vec_const[C0], rnd=r)
+                            emit_vselect(val, ib2, s1, s2, rnd=r)
+                            did_xor = True
+                            skip_s0 = True
+                        elif use_spec:
                             v1 = new_temp()
                             v2 = new_temp()
                             emit_flex("^", v1, ("r", val), ("r", qv[0]), rnd=r)
@@ -804,57 +943,76 @@ class KernelBuilder:
                     elif depth == 4:
                         if (i, r) in conv_set:
                             p = [new_temp() for _ in range(8)]
+                            p_nodes = []
                             for idx in range(8):
                                 if dual_leaf_d4 and idx < k_dual_d4:
-                                    emit_dual_mux(p[idx], k, tree4_consts[idx], tree4_consts[8 + idx], tree_diff4[idx], rnd=r)
+                                    p_nodes.append(emit_dual_mux(p[idx], k, tree4_consts[idx], tree4_consts[8 + idx], tree_diff4[idx], rnd=r))
                                 else:
-                                    emit_vselect(p[idx], k, tree4_consts[idx], tree4_consts[8 + idx], rnd=r)
+                                    p_nodes.append(emit_vselect(p[idx], k, tree4_consts[idx], tree4_consts[8 + idx], rnd=r))
+                            if cfg.get("anti_hoist", True) and last_ib2_nd is not None:
+                                for ndp in p_nodes:
+                                    extra_dag_edges.append((last_ib2_nd.id, ndp.id, 1))
                             q = [new_temp() for _ in range(4)]
                             for idx in range(4):
                                 emit_vselect(q[idx], ib1, p[idx], p[4 + idx], rnd=r)
                             rr = [new_temp() for _ in range(2)]
                             for idx in range(2):
                                 emit_vselect(rr[idx], ib2, q[idx], q[2 + idx], rnd=r)
-                            node = new_temp()
-                            emit_vselect(node, b3, rr[0], rr[1], rnd=r)
+                            if use_spec:
+                                v1 = new_temp()
+                                v2 = new_temp()
+                                emit_flex("^", v1, ("r", val), ("r", rr[0]), rnd=r)
+                                emit_flex("^", v2, ("r", val), ("r", rr[1]), rnd=r)
+                                emit_vselect(val, b3, v1, v2, rnd=r)
+                                did_xor = True
+                            else:
+                                node = new_temp()
+                                emit_vselect(node, b3, rr[0], rr[1], rnd=r)
                             if not last:
                                 emit_addr5_base(k, k, ib1, ib2, b3, r)
                         else:
-                            emit_addr4(k, k, ib1, ib2, b3, r)
+                            emit_addr4(k, k, ib1, ib2, b3, r, b3_inv=(fold_mem_depth >= 4))
                             node = new_temp()
                             for j in range(VLEN):
-                                emit_load_scalar((node, j), (k, j), rnd=r)
+                                ld = emit_load_scalar((node, j), (k, j), rnd=r)
+                                if 4 in depth_vstore_nodes:
+                                    for vs_id in depth_vstore_nodes[4]:
+                                        extra_dag_edges.append((vs_id, ld.id, 1))
                     else:
                         node = new_temp()
                         for j in range(VLEN):
-                            emit_load_scalar((node, j), (k, j), rnd=r)
+                            ld = emit_load_scalar((node, j), (k, j), rnd=r)
+                            if depth in depth_vstore_nodes:
+                                for vs_id in depth_vstore_nodes[depth]:
+                                    extra_dag_edges.append((vs_id, ld.id, 1))
 
                     if not did_xor:
                         emit_flex("^", val, ("r", val), ("r", node), rnd=r)
-                    emit_hash(val, r, fold_c5=next_is_cached)
+                    emit_hash(val, r, fold_c5=next_is_cached, skip_s0=skip_s0)
                     if last or depth == forest_height:
                         continue
                     if depth == 0:
                         emit_flex("&", k, ("r", val), ("c", 1), rnd=r)
                     elif depth == 1:
                         ib1 = new_temp()
-                        emit_flex("&", ib1, ("r", val), ("c", 1), rnd=r)
+                        last_ib1_nd = emit_flex("&", ib1, ("r", val), ("c", 1), rnd=r)
                     elif depth == 2:
                         ib2 = new_temp()
-                        emit_flex("&", ib2, ("r", val), ("c", 1), rnd=r)
+                        last_ib2_nd = emit_flex("&", ib2, ("r", val), ("c", 1), rnd=r)
                     elif depth == 3:
                         b3 = new_temp()
                         emit_flex("&", b3, ("r", val), ("c", 1), rnd=r)
                     elif depth == 4 and (i, r) in conv_set:
                         vb = new_temp()
                         nb = emit_flex("&", vb, ("r", val), ("c", 1), rnd=r)
-                        na = emit_flex("+", k, ("r", k), ("r", vb), rnd=r)
+                        opn = "-" if next_is_cached else "+"
+                        na = emit_flex(opn, k, ("r", k), ("r", vb), rnd=r)
                         nb.tag = na.tag = "addr"
                     else:
                         vb = new_temp()
                         nb = emit_flex("&", vb, ("r", val), ("c", 1), rnd=r)
                         step = new_temp()
-                        ns = emit_tri(step, vb, rnd=r)
+                        ns = emit_tri(step, vb, inverted=next_is_cached, rnd=r)
                         na = emit_madd(k, k, vec_const[2], step, rnd=r)
                         nb.tag = ns.tag = na.tag = "addr"
 
@@ -863,7 +1021,6 @@ class KernelBuilder:
             for i in range(nvec):
                 emit_vstore(val_addr_tokens[i], val_regs[i], vec=i, rnd=-1)
 
-            extra_dag_edges = []
             delay_marker = cfg.get("tree4_delay_marker")
             if delay_marker is not None and tree4_bcast_nodes:
                 mv, mr = int(delay_marker[0]), int(delay_marker[1])
@@ -949,16 +1106,22 @@ class KernelBuilder:
             return (nd.flex_opn, (nd.flex_dest, j), atok, btok)
 
         def tri_slot_flow(nd):
-            dest, bit, s1mP, vc1, vc2 = nd.p6
-            return ("vselect", dest, bit, vc2, vc1)
+            dest, bit, s_const, vc1, vc2, inv = nd.p6
+            if not inv:
+                return ("vselect", dest, bit, vc2, vc1)
+            return ("vselect", dest, bit, vc1, vc2)
 
         def tri_slot_valu(nd):
-            dest, bit, s1mP, vc1, vc2 = nd.p6
-            return ("+", dest, bit, vc1)
+            dest, bit, s_const, vc1, vc2, inv = nd.p6
+            if not inv:
+                return ("+", dest, bit, vc1)
+            return ("-", dest, vc2, bit)
 
         def tri_aslot(nd, j):
-            dest, bit, s1mP, vc1, vc2 = nd.p6
-            return ("+", (dest, j), (bit, j), s1mP)
+            dest, bit, s_const, vc1, vc2, inv = nd.p6
+            if not inv:
+                return ("+", (dest, j), (bit, j), s_const)
+            return ("-", (dest, j), s_const, (bit, j))
 
         def dual_slot_flow(nd):
             dest, cond, vfalse, vtrue, vdiff = nd.p6
@@ -1038,10 +1201,12 @@ class KernelBuilder:
                 elif nd.kind == "dual":
                     heapq.heappush(h_dual, item)
                 else:
-                    heapq.heappush(heaps[nd.engine], item)
+                    if nd.engine == "load" and cfg.get("defer_r15_loads") and nd.rnd == 15:
+                        heapq.heappush(heaps["load"], (1e9 - score[u], u))
+                    else:
+                        heapq.heappush(heaps[nd.engine], item)
 
             t_cur = 0
-
             def release(u, end_c):
                 for v, lat in succs[u]:
                     cand = end_c + lat
@@ -1526,6 +1691,7 @@ class KernelBuilder:
             cur = run_schedule(meta, cur_s, cfg)
             best_sc = cur if cur["K"] <= maxb else None
             best_fs = list(cur_s)
+            best_k = cur["K"]
             for _ in range(fbj_rounds):
                 rscore = [cur["end"][u] * 1000.0 + base_score[u] * 1e-3 for u in range(nn)]
                 sr = run_schedule(meta_rev, rscore, jcfg)
@@ -1538,6 +1704,9 @@ class KernelBuilder:
                     or (sf["n_cycles"] == best_sc["n_cycles"] and sf["K"] < best_sc["K"])
                 ):
                     best_sc = sf
+                    best_fs = list(fscore)
+                elif best_sc is None and sf["K"] < best_k:
+                    best_k = sf["K"]
                     best_fs = list(fscore)
                 cur = sf
             return best_sc, best_fs
@@ -1586,12 +1755,17 @@ class KernelBuilder:
             return True, len(program)
 
         nvec = batch_size // VLEN
+        nvec = batch_size // VLEN
         is_hot = (forest_height == 10 and rounds == 16 and nvec == 32)
         if is_hot:
             base_cfg = {
-                "conv_r4_vectors": list(range(18, 32)),
+                "par23": True,
+                "fold_mem_depth": 7,
+                "conv_r4_vectors": list(range(17, 32)),
                 "conv_last_vectors": list(range(15)) + [31],
                 "spec_vecs": (0,),
+                "spec_s0_vecs": (),
+                "spec_tail_vecs": (30, 31),
                 "flow_c1": True,
                 "reorder_c1": True,
                 "early_madd_vecs": (),
@@ -1602,6 +1776,7 @@ class KernelBuilder:
                 "dual_leaf_d4": True,
                 "k_dual_d4": 8,
                 "flow_val_addrs": 11,
+                "d0_alu_all": False,
                 "d0_alu_vecs": (0, 1, 2, 3),
                 "alu_only_c5": True,
                 "dyn_vk": True,
@@ -1610,7 +1785,7 @@ class KernelBuilder:
                 "budget_bias": 20.0,
                 "flex_bias": -2.0,
                 "tail_fb": -2.0,
-                "tail_fb_t": 910,
+                "tail_fb_t": 900,
                 "flow_q_min": 6,
                 "dual_pen": 5000.0,
                 "nosplit_vecs": (0, 1, 2, 3),
@@ -1618,13 +1793,15 @@ class KernelBuilder:
                 "tree4_delay_marker": (0, 7),
                 "urgent_valu_vecs": (0, 1, 2),
                 "urgent_t": 65,
+                "anti_hoist": True,
+                "defer_r15_loads": True,
             }
             hot_cfg = dict(base_cfg)
             hot_cfg.update({
-                "budget_bias": -20.0,
+                "budget_bias": -10.0,
                 "flex_bias": -2.0,
                 "tail_fb": -4.0,
-                "tail_fb_t": 910,
+                "tail_fb_t": 900,
                 "flow_q_min": 0,
                 "dual_pen": 0.0,
             })
@@ -1634,10 +1811,13 @@ class KernelBuilder:
             height = meta["height"]
             extra = meta["extra"]
             maxb = (SCRATCH_SIZE - meta["sp"]) // VLEN
-            setup_loads = tuple(u for u, nd in enumerate(nodes) if nd.engine == "load" and nd.vec < 0)
+            setup_loads = tuple(
+                u for u, nd in enumerate(nodes)
+                if nd.vec < 0 and (nd.engine == "load" or extra.get(u, 0.0) >= 84000.0)
+            )
             score = [
                 float(height[u]) + extra.get(u, 0.0) + (
-                    20.0 * (nvec - 1 - nd.vec) * (1.0 - 0.85 * (nd.rnd / 15.0))
+                    80.0 * (nvec - 1 - nd.vec) * (1.0 - 0.50 * (nd.rnd / 15.0))
                     if nd.vec >= 0 and nd.rnd is not None and nd.rnd >= 0 else 0.0
                 )
                 for u, nd in enumerate(nodes)
@@ -1654,6 +1834,7 @@ class KernelBuilder:
             jcfg["flow_q_min"] = 0
             jcfg["dual_pen"] = 0.0
             jcfg["urgent_valu_vecs"] = ()
+            jcfg["defer_r15_loads"] = False
 
             _, fs1 = run_fbj(meta, meta_rev, score, score, base_cfg, jcfg, maxb, fbj_rounds=2, setup_loads=setup_loads)
             sched, best_fs = run_fbj(meta, meta_rev, score, fs1, hot_cfg, jcfg, maxb, fbj_rounds=5, setup_loads=setup_loads)
@@ -1664,15 +1845,19 @@ class KernelBuilder:
                 hc = dict(hot_cfg)
                 hc["flex_bias"] = rng_p.choice([-12.0, -8.0, -5.0, -3.0, -1.0, 1.0, 3.0])
                 hc["tail_fb"] = rng_p.choice([-12.0, -8.0, -4.0, -1.0, 2.0, 5.0])
-                hc["tail_fb_t"] = rng_p.choice([880, 900, 920, 940])
-                hc["budget_bias"] = rng_p.choice([-35.0, -25.0, -15.0, -5.0, 5.0])
+                hc["tail_fb_t"] = rng_p.choice([870, 890, 910, 930])
+                hc["budget_bias"] = -10.0 + rng_p.choice([-15.0, -5.0, 0.0, 10.0, 20.0])
                 sc, fs = run_fbj(meta, meta_rev, score, ps, hc, jcfg, maxb, fbj_rounds=3, setup_loads=setup_loads)
                 if sc and (sched is None or sc["n_cycles"] < sched["n_cycles"] or (sc["n_cycles"] == sched["n_cycles"] and sc["K"] < sched["K"])):
                     sched, best_fs = sc, fs
-                    if sched["n_cycles"] <= 965:
+                    if sched["n_cycles"] <= 956:
                         break
         else:
             cfg = {
+                "par23": False,
+                "fold_mem_depth": 0,
+                "anti_hoist": False,
+                "defer_r15_loads": False,
                 "K15": min(9, nvec),
                 "spec_vecs": (),
                 "d0_alu_vecs": (),
