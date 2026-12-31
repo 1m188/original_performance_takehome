@@ -91,28 +91,29 @@ class KernelBuilder:
         import heapq
         from collections import defaultdict
 
+        C0 = 0x7ED55D16
+        C1 = 0xC761C23C
+        C2 = 0x165667B1
+        C3 = 0xD3A2646C
+        C4 = 0xFD7046C5
         C5 = 0xB55A4F09
+        C23 = (C2 + C3) % (2**32)
+        M3 = (-512 * C3) % (2**32)
         HASH_SCALAR_VALS = [
             4097,
-            0x7ED55D16,
-            0xC761C23C,
+            C0,
+            C1,
             19,
             33,
-            0x165667B1,
-            0xD3A2646C,
+            C23,
+            512,
+            M3,
             9,
-            0xFD7046C5,
-            0xB55A4F09,
+            C4,
+            C5,
             16,
         ]
-        BIG_HASH_VALS = [
-            0x7ED55D16,
-            0xC761C23C,
-            0x165667B1,
-            0xD3A2646C,
-            0xFD7046C5,
-            0xB55A4F09,
-        ]
+        BIG_HASH_VALS = [C0, C1, C23, M3, C4, C5]
         ENGINES = ("alu", "valu", "load", "store", "flow")
 
         class Reg:
@@ -174,6 +175,9 @@ class KernelBuilder:
             dual_leaf_d4 = bool(cfg.get("dual_leaf_d4", True))
             flow_val_addrs = int(cfg.get("flow_val_addrs", 0))
             d0_alu_vecs = set(cfg.get("d0_alu_vecs", (0, 1, 2, 3)))
+            alu_only_c5 = bool(cfg.get("alu_only_c5", False))
+            dyn_vk = bool(cfg.get("dyn_vk", False))
+            valu_init_consts = bool(cfg.get("valu_init_consts", False))
 
             next_rid = 0
             fresh_regs = []
@@ -202,8 +206,14 @@ class KernelBuilder:
                 assert sp <= SCRATCH_SIZE, f"out of scratch {sp}"
                 return a
 
-            val_regs = [new_reg(alloc(VLEN)) for _ in range(nvec)]
-            k_regs = [new_reg(alloc(VLEN)) for _ in range(nvec)]
+            if dyn_vk:
+                val_regs = [new_temp() for _ in range(nvec)]
+                k_regs_p1 = [new_temp() for _ in range(nvec)]
+                k_regs_p2 = [new_temp() for _ in range(nvec)]
+            else:
+                val_regs = [new_reg(alloc(VLEN)) for _ in range(nvec)]
+                k_regs_p1 = [new_reg(alloc(VLEN)) for _ in range(nvec)]
+                k_regs_p2 = k_regs_p1
 
             raw_vals = list(HASH_SCALAR_VALS) + [1, 2, 4, 6, 8, 15, -2, -4, -8, -16]
             scalar_vals = []
@@ -225,7 +235,9 @@ class KernelBuilder:
                 p_addr4_lo = alloc(1)
                 p_addr5_hi = s_tmp
 
-            required_vec_vals = list(HASH_SCALAR_VALS) + [1, 2]
+            required_vec_vals = [
+                v for v in HASH_SCALAR_VALS if not (alu_only_c5 and v == C5)
+            ] + [1, 2]
             if need_runtime_consts:
                 required_vec_vals += [-2, -4, -8]
             vec_vals_unique = []
@@ -487,6 +499,8 @@ class KernelBuilder:
             extra[n_s19.id] = 186500.0
             n_s9 = emit_alu("+", sa[9], sa[8], sa[1], vec=-1, rnd=-1)
             extra[n_s9.id] = 186000.0
+            n_s512 = emit_alu("<<", sa[512], sa[1], sa[9], vec=-1, rnd=-1)
+            extra[n_s512.id] = 185500.0
             n_s15 = emit_alu("-", sa[15], sa[16], sa[1], vec=-1, rnd=-1)
             extra[n_s15.id] = 185000.0
             n_s33 = emit_alu("+", sa[33], sa[16], sa[16], vec=-1, rnd=-1)
@@ -530,9 +544,32 @@ class KernelBuilder:
                 tree4_high = new_temp()
                 tree4_high_node = emit_vload(tree4_high, p_base4_p8, vec=-1, rnd=-1)
 
+            if valu_init_consts and need_runtime_consts:
+                vinit_set = {1, 2, -2, -4, -8, 9, 16, 33, 512}
+                def emit_vop(opn, dest, a, b, pri):
+                    nd = add_node(
+                        "fixed", "valu", (opn, dest, a, b),
+                        vreg_keys(a) + vreg_keys(b), vreg_keys(dest), vec=-1, rnd=-1,
+                    )
+                    extra[nd.id] = pri
+                    return nd
+                emit_vop("==", vec_const[1], vec_const[1], vec_const[1], 195000.0)
+                emit_vop("+", vec_const[2], vec_const[1], vec_const[1], 194000.0)
+                emit_vop("-", vec_const[-2], vec_const[-2], vec_const[2], 193000.0)
+                emit_vop("+", vec_const[-4], vec_const[-2], vec_const[-2], 192500.0)
+                emit_vop("+", vec_const[-8], vec_const[-4], vec_const[-4], 192000.0)
+                emit_vop("*", vec_const[16], vec_const[-4], vec_const[-4], 191800.0)
+                emit_vop("-", vec_const[9], vec_const[1], vec_const[-8], 191500.0)
+                emit_vop("<<", vec_const[512], vec_const[1], vec_const[9], 191300.0)
+                nd33 = emit_madd(vec_const[33], vec_const[16], vec_const[2], vec_const[1], vec=-1, rnd=-1)
+                extra[nd33.id] = 191200.0
+            else:
+                vinit_set = set()
             for v in vec_vals_unique:
+                if v in vinit_set:
+                    continue
                 nd = emit_vbroadcast(vec_const[v], sa[v], vec=-1, rnd=-1)
-                if v in (4097, 0x7ED55D16, 19, 0xC761C23C, C5):
+                if v in (4097, C0, 19, C1, C23, M3, C4, C5):
                     extra[nd.id] = 150000.0
             if need_runtime_consts:
                 emit_vbroadcast(vc_1mP, s_1mP, vec=-1, rnd=-1)
@@ -546,16 +583,24 @@ class KernelBuilder:
             nd_t0 = emit_vbroadcast(tree_consts[0], (tree_low, 0), vec=-1, rnd=-1)
             extra[nd_t0.id] = 145000.0
             tree_low_c5 = new_temp()
-            nd_tlc5 = emit_flex("^", tree_low_c5, ("r", tree_low), ("c", C5), vec=-1, rnd=-1)
-            extra[nd_tlc5.id] = 144000.0
+            if alu_only_c5:
+                for j in range(VLEN):
+                    emit_alu("^", (tree_low_c5, j), (tree_low, j), sa[C5], vec=-1, rnd=-1)
+            else:
+                nd_tlc5 = emit_flex("^", tree_low_c5, ("r", tree_low), ("c", C5), vec=-1, rnd=-1)
+                extra[nd_tlc5.id] = 144000.0
             nd_t0c5 = emit_vbroadcast(tree0_c5, (tree_low_c5, 0), vec=-1, rnd=-1)
             extra[nd_t0c5.id] = 130000.0
 
             tree_high_c5 = None
             if n_tree_consts > 8:
                 tree_high_c5 = new_temp()
-                nd_thc5 = emit_flex("^", tree_high_c5, ("r", tree_high), ("c", C5), vec=-1, rnd=-1)
-                extra[nd_thc5.id] = 143000.0
+                if alu_only_c5:
+                    for j in range(VLEN):
+                        emit_alu("^", (tree_high_c5, j), (tree_high, j), sa[C5], vec=-1, rnd=-1)
+                else:
+                    nd_thc5 = emit_flex("^", tree_high_c5, ("r", tree_high), ("c", C5), vec=-1, rnd=-1)
+                    extra[nd_thc5.id] = 143000.0
 
             for idx in range(1, n_tree_consts):
                 src = (tree_low_c5, idx) if idx < 8 else (tree_high_c5, idx - 8)
@@ -579,8 +624,13 @@ class KernelBuilder:
             if need_tree4:
                 tree4_low_c5 = new_temp()
                 tree4_high_c5 = new_temp()
-                tree4_bcast_nodes.append(emit_flex("^", tree4_low_c5, ("r", tree4_low), ("c", C5), vec=-1, rnd=-1))
-                tree4_bcast_nodes.append(emit_flex("^", tree4_high_c5, ("r", tree4_high), ("c", C5), vec=-1, rnd=-1))
+                if alu_only_c5:
+                    for j in range(VLEN):
+                        tree4_bcast_nodes.append(emit_alu("^", (tree4_low_c5, j), (tree4_low, j), sa[C5], vec=-1, rnd=-1))
+                        tree4_bcast_nodes.append(emit_alu("^", (tree4_high_c5, j), (tree4_high, j), sa[C5], vec=-1, rnd=-1))
+                else:
+                    tree4_bcast_nodes.append(emit_flex("^", tree4_low_c5, ("r", tree4_low), ("c", C5), vec=-1, rnd=-1))
+                    tree4_bcast_nodes.append(emit_flex("^", tree4_high_c5, ("r", tree4_high), ("c", C5), vec=-1, rnd=-1))
                 for idx in range(16):
                     src = (tree4_low_c5, idx) if idx < 8 else (tree4_high_c5, idx - 8)
                     tree4_bcast_nodes.append(emit_vbroadcast(tree4_consts[idx], src, vec=-1, rnd=-1))
@@ -605,9 +655,9 @@ class KernelBuilder:
             add_load_order(tree_low_node)
             add_load_order(val_load_nodes[0])
             lo_pairs = (
-                [(1, 0xC761C23C), (2, 0x165667B1), (3, 0xD3A2646C), (4, 0xFD7046C5), (5, C5)]
+                [(1, C1), (2, C23), (3, M3), (4, C4), (5, C5)]
                 if cfg.get("reorder_c1", False)
-                else [(1, C5), (2, 0xC761C23C), (3, 0x165667B1), (4, 0xD3A2646C), (5, 0xFD7046C5)]
+                else [(1, C5), (2, C1), (3, C23), (4, M3), (5, C4)]
             )
             for vi, cv in lo_pairs:
                 if vi < nvec:
@@ -630,35 +680,42 @@ class KernelBuilder:
                 extra[nd.id] = 100000.0 - rank * 100.0
 
             def emit_hash(val_reg, rnd, fold_c5=False):
-                emit_madd(val_reg, val_reg, vec_const[4097], vec_const[0x7ED55D16], rnd=rnd)
+                emit_madd(val_reg, val_reg, vec_const[4097], vec_const[C0], rnd=rnd)
                 t = new_temp()
-                emit_flex("^", t, ("r", val_reg), ("c", 0xC761C23C), rnd=rnd)
+                emit_flex("^", t, ("r", val_reg), ("c", C1), rnd=rnd)
                 emit_flex(">>", val_reg, ("r", val_reg), ("c", 19), rnd=rnd)
                 emit_flex("^", val_reg, ("r", t), ("r", val_reg), rnd=rnd)
-                emit_madd(val_reg, val_reg, vec_const[33], vec_const[0x165667B1], rnd=rnd)
+                # Algebraic fusion of Stage 2 & Stage 3:
+                # ap = val * 33 + (C2 + C3); t = ap * 512 + (-512 * C3); val = ap ^ t
+                emit_madd(val_reg, val_reg, vec_const[33], vec_const[C23], rnd=rnd)
                 t = new_temp()
-                emit_flex("+", t, ("r", val_reg), ("c", 0xD3A2646C), rnd=rnd)
-                emit_flex("<<", val_reg, ("r", val_reg), ("c", 9), rnd=rnd)
-                emit_flex("^", val_reg, ("r", t), ("r", val_reg), rnd=rnd)
-                emit_madd(val_reg, val_reg, vec_const[9], vec_const[0xFD7046C5], rnd=rnd)
+                emit_madd(t, val_reg, vec_const[512], vec_const[M3], rnd=rnd)
+                emit_flex("^", val_reg, ("r", val_reg), ("r", t), rnd=rnd)
+                emit_madd(val_reg, val_reg, vec_const[9], vec_const[C4], rnd=rnd)
                 if fold_c5:
                     t = new_temp()
                     emit_flex(">>", t, ("r", val_reg), ("c", 16), rnd=rnd)
                     emit_flex("^", val_reg, ("r", val_reg), ("r", t), rnd=rnd)
                 else:
                     t = new_temp()
-                    emit_flex("^", t, ("r", val_reg), ("c", C5), rnd=rnd)
+                    if alu_only_c5:
+                        for j in range(VLEN):
+                            emit_alu("^", (t, j), (val_reg, j), sa[C5], vec=cur_vec, rnd=rnd)
+                    else:
+                        emit_flex("^", t, ("r", val_reg), ("c", C5), rnd=rnd)
                     emit_flex(">>", val_reg, ("r", val_reg), ("c", 16), rnd=rnd)
                     emit_flex("^", val_reg, ("r", t), ("r", val_reg), rnd=rnd)
 
             for i in range(nvec):
                 cur_vec = i
                 val = val_regs[i]
-                k = k_regs[i]
+                k = k_regs_p1[i]
                 ib1 = ib2 = b3 = None
                 for r in range(rounds):
                     cur_rnd = r
                     depth = r % wrap_period
+                    if r == wrap_period:
+                        k = k_regs_p2[i]
                     last = r == rounds - 1
                     use_spec = (i in spec_vecs) and (r < 4)
                     did_xor = False
@@ -1532,8 +1589,8 @@ class KernelBuilder:
         is_hot = (forest_height == 10 and rounds == 16 and nvec == 32)
         if is_hot:
             base_cfg = {
-                "conv_r4_vectors": [28, 29, 30, 31],
-                "conv_last_vectors": list(range(14)) + [31],
+                "conv_r4_vectors": list(range(18, 32)),
+                "conv_last_vectors": list(range(15)) + [31],
                 "spec_vecs": (0,),
                 "flow_c1": True,
                 "reorder_c1": True,
@@ -1543,28 +1600,31 @@ class KernelBuilder:
                 "dual_leaf_d2": False,
                 "dual_leaf_d3": True,
                 "dual_leaf_d4": True,
-                "k_dual_d4": 6,
+                "k_dual_d4": 8,
                 "flow_val_addrs": 11,
                 "d0_alu_vecs": (0, 1, 2, 3),
+                "alu_only_c5": True,
+                "dyn_vk": True,
+                "valu_init_consts": True,
                 "flow_policy": "dynbudget_score",
                 "budget_bias": 20.0,
-                "flex_bias": 0.0,
-                "tail_fb": 0.0,
-                "tail_fb_t": 960,
+                "flex_bias": -2.0,
+                "tail_fb": -2.0,
+                "tail_fb_t": 910,
                 "flow_q_min": 6,
                 "dual_pen": 5000.0,
                 "nosplit_vecs": (0, 1, 2, 3),
                 "nosplit_rnd_max": 4,
-                "tree4_delay_marker": (0, 11),
+                "tree4_delay_marker": (0, 7),
                 "urgent_valu_vecs": (0, 1, 2),
                 "urgent_t": 65,
             }
             hot_cfg = dict(base_cfg)
             hot_cfg.update({
                 "budget_bias": -20.0,
-                "flex_bias": 4.0,
-                "tail_fb": 6.0,
-                "tail_fb_t": 955,
+                "flex_bias": -2.0,
+                "tail_fb": -4.0,
+                "tail_fb_t": 910,
                 "flow_q_min": 0,
                 "dual_pen": 0.0,
             })
@@ -1597,19 +1657,19 @@ class KernelBuilder:
 
             _, fs1 = run_fbj(meta, meta_rev, score, score, base_cfg, jcfg, maxb, fbj_rounds=2, setup_loads=setup_loads)
             sched, best_fs = run_fbj(meta, meta_rev, score, fs1, hot_cfg, jcfg, maxb, fbj_rounds=5, setup_loads=setup_loads)
-            rng_p = random.Random(1008)
+            rng_p = random.Random(960)
             for tr in range(12):
                 amp = (150.0, 400.0, 1000.0, 2200.0)[tr % 4]
                 ps = [best_fs[u] + rng_p.uniform(-amp, amp) for u in range(nn)]
                 hc = dict(hot_cfg)
-                hc["flex_bias"] = rng_p.choice([0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
-                hc["tail_fb"] = rng_p.choice([2.0, 4.0, 6.0, 8.0])
-                hc["tail_fb_t"] = rng_p.choice([940, 955, 970])
-                hc["budget_bias"] = rng_p.choice([-35.0, -25.0, -15.0, -5.0])
+                hc["flex_bias"] = rng_p.choice([-12.0, -8.0, -5.0, -3.0, -1.0, 1.0, 3.0])
+                hc["tail_fb"] = rng_p.choice([-12.0, -8.0, -4.0, -1.0, 2.0, 5.0])
+                hc["tail_fb_t"] = rng_p.choice([880, 900, 920, 940])
+                hc["budget_bias"] = rng_p.choice([-35.0, -25.0, -15.0, -5.0, 5.0])
                 sc, fs = run_fbj(meta, meta_rev, score, ps, hc, jcfg, maxb, fbj_rounds=3, setup_loads=setup_loads)
                 if sc and (sched is None or sc["n_cycles"] < sched["n_cycles"] or (sc["n_cycles"] == sched["n_cycles"] and sc["K"] < sched["K"])):
                     sched, best_fs = sc, fs
-                    if sched["n_cycles"] <= 1008:
+                    if sched["n_cycles"] <= 965:
                         break
         else:
             cfg = {
